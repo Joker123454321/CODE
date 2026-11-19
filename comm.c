@@ -4,9 +4,13 @@
   * @brief   串口收发实现
   *
   *          - 中断里只做一件事：把字节塞进环形缓冲，绝不在中断里解析；
-  *          - 主循环 Comm_Poll() 逐字节拼行，再按协议解析；
-  *          - 环形缓冲是单生产（中断）/单消费（主循环）模型，head/tail 用
-  *            volatile uint16_t，Cortex-M4 上读写是原子的，不需要关中断。
+  *          - 主循环 Comm_Poll() 把视觉字节喂给 comm/gl_vision_receiver 的
+  *            字节流解析器（自动找帧头 + CRC 校验 + 滑窗纠错），
+  *            只有"CRC 通过且 seq 有进展"的新帧才会更新快照；
+  *          - 无线口仍然是 ASCII 行协议，逐字节拼行再解析。
+  *
+  *          环形缓冲是单生产（中断）/单消费（主循环）模型，head/tail 用
+  *          volatile uint16_t，Cortex-M4 上读写是原子的，不需要关中断。
   ******************************************************************************
   */
 #include <stdio.h>
@@ -16,6 +20,8 @@
 
 #include "board_config.h"
 #include "comm.h"
+#include "gl_feedback_protocol.h"
+#include "gl_vision_receiver.h"
 
 /* NEUQ_Uart.c 里有这个实现，但头文件漏了声明，这里补一条 */
 extern void NEUQ_Uart_Enable_RX_Interrupt(UART_DEV_ENUM DEV_select, uint8_t priority);
@@ -33,13 +39,14 @@ typedef struct
 static Comm_Ring s_ring_vision;
 static Comm_Ring s_ring_debug;
 
-static char  s_line_vision[COMM_LINE_MAX];
-static uint16_t s_line_vision_len;
-static char  s_line_debug[COMM_LINE_MAX];
+static char     s_line_debug[COMM_LINE_MAX];
 static uint16_t s_line_debug_len;
 
-static VisionFrame s_vision;
-static uint8_t  s_have_frame;
+/* 协议层状态：必须放静态区，别摊在栈上 */
+static GlVisionReceiver s_rx;
+static VisionFrame      s_vision;
+
+static uint16_t s_fb_seq;
 static char     s_tune_key;
 static float    s_tune_value;
 static uint8_t  s_tune_pending;
@@ -77,7 +84,131 @@ static uint8_t ring_get(Comm_Ring *r, uint8_t *byte)
 }
 
 /* --------------------------------------------------------------------------
- * 轻量数字解析（不依赖 sscanf，省 flash 也快）
+ * 二进制帧 → 兼容快照
+ *
+ * 为什么还要维护 dev / flags 这两个"旧量"：
+ *   M1 阶段 race.c / line_follow.c 还没换成纯追踪，先让它们靠映射位继续工作，
+ *   把"换协议"和"换控制器"分两次验证；M3 之后 dev 只作调试量。
+ * ------------------------------------------------------------------------ */
+
+/* 图像侧是否要求停车。
+ * 注意 BLOCKED 的取舍：协议允许把它当停车请求，但它也可能因为"反馈还没到/
+ * 几何条件暂时不满足"而瞬时置位；若照单全收，正常跑着的一圈会被一个瞬时
+ * 标志停死。所以这里**只在路障处理已激活时才认 BLOCKED**，
+ * STOP 与"已激活且限速=0"照常执行。 */
+static uint8_t vision_stop_requested(const GlWireMessage *m)
+{
+    uint8_t active;
+
+    active = ((m->obstacle_flags & GL_OBSTACLE_ACTIVE) != 0u) ? 1u : 0u;
+
+    if ((m->obstacle_flags & GL_OBSTACLE_STOP) != 0u) {
+        return 1u;
+    }
+    if ((active != 0u) && ((m->obstacle_flags & GL_OBSTACLE_BLOCKED) != 0u)) {
+        return 1u;
+    }
+    if ((active != 0u) && (m->obstacle_speed_limit_mmps == 0u)) {
+        return 1u;
+    }
+    return 0u;
+}
+
+/* 断路盲区：协议 §4 把 gap_state=2/3/4/6 定义为"已确认断路"。
+ * 这里只取 2/3（CROSSING / EXIT_CONFIRM）作为"该进 GAP 状态"的时刻：
+ * 4(RECOVERY) 表示已经看到线在恢复，6(PREDICTED) 只是短时预测，
+ * 都不该再触发一次盲行。M2 会把这段判据搬进新的元素表。 */
+static uint8_t vision_in_gap(const GlWireMessage *m)
+{
+    if ((m->gap_state == (uint8_t)GL_WIRE_GAP_CROSSING) ||
+        (m->gap_state == (uint8_t)GL_WIRE_GAP_EXIT_CONFIRM)) {
+        return 1u;
+    }
+    return 0u;
+}
+
+static void vision_take(const GlWireMessage *m, uint32_t now)
+{
+    uint8_t flags;
+    uint8_t stop;
+    float   dev;
+
+    /* --- 丢帧统计：正常情况下 seq 只会 +1 --- */
+    if ((s_vision.frames != 0u) &&
+        ((uint16_t)((uint16_t)m->sequence - s_vision.seq) != 1u)) {
+        s_vision.drops++;
+    }
+
+    s_vision.seq      = m->sequence;
+    s_vision.stamp_ms = now;
+    s_vision.frames++;
+
+    /* --- 导航字段原样保留，供 M3 纯追踪 / 延迟补偿使用 --- */
+    s_vision.xP_mm       = m->xP_mm;
+    s_vision.yP_mm       = m->yP_mm;
+    s_vision.age_ms      = m->age_ms;
+    s_vision.gap_state   = m->gap_state;
+    s_vision.path_source = m->path_source;
+    s_vision.cross_state = m->cross_state;
+    s_vision.circle_state = m->circle_state;
+
+    /* --- 路障字段原样保留，供 M4 使用 --- */
+    s_vision.obstacle_color      = m->obstacle_color;
+    s_vision.obstacle_state      = m->obstacle_state;
+    s_vision.obstacle_flags      = m->obstacle_flags;
+    s_vision.obstacle_side       = m->obstacle_side;
+    s_vision.obstacle_speed_limit_mmps = m->obstacle_speed_limit_mmps;
+    s_vision.obstacle_distance_mm = m->obstacle_distance_mm;
+    s_vision.obstacle_stopped_ms  = m->obstacle_stopped_ms;
+
+    stop = vision_stop_requested(m);
+
+    /* --- 旧量 1：归一化偏差（车偏左为正） ---
+     * yP 是"赛道中心在车左边多少"：车偏左 ⇒ 中心在右 ⇒ yP<0 ⇒ dev>0。
+     * 尺度沿用旧约定：|dev|=100 ≈ 半赛道宽 225 mm。 */
+    dev = -((float)m->yP_mm) * (VISION_DEV_MAX / VISION_HALF_TRACK_MM);
+    if (dev > VISION_DEV_MAX) {
+        dev = VISION_DEV_MAX;
+    } else if (dev < -VISION_DEV_MAX) {
+        dev = -VISION_DEV_MAX;
+    }
+    s_vision.dev = dev;
+
+    /* --- 旧量 2：标志位映射 --- */
+    flags = 0u;
+    if ((m->flags & GL_WIRE_POINT_VALID) != 0u) {
+        flags |= VISION_FLAG_VALID;
+        if (vision_in_gap(m) == 0u) {
+            flags |= VISION_FLAG_LINE;
+        }
+    }
+    if (m->cross_state != (uint8_t)GL_WIRE_CROSS_NONE) {
+        flags |= VISION_FLAG_CROSS;
+    }
+    if (m->circle_state != (uint8_t)GL_WIRE_CIRCLE_NONE) {
+        flags |= VISION_FLAG_RING_IN;
+        if ((m->circle_state == (uint8_t)GL_WIRE_CIRCLE_LEFT_OUT) ||
+            (m->circle_state == (uint8_t)GL_WIRE_CIRCLE_RIGHT_OUT) ||
+            (m->circle_state == (uint8_t)GL_WIRE_CIRCLE_LEFT_END) ||
+            (m->circle_state == (uint8_t)GL_WIRE_CIRCLE_RIGHT_END)) {
+            flags |= VISION_FLAG_RING_OUT;
+        }
+    }
+    if (vision_in_gap(m) != 0u) {
+        flags |= VISION_FLAG_GAP;
+    }
+    if (stop != 0u) {
+        flags |= VISION_FLAG_STOP;
+    }
+    s_vision.flags = flags;
+
+    s_vision.point_valid = (((m->flags & GL_WIRE_POINT_VALID) != 0u) &&
+                            ((m->flags & GL_WIRE_UNEXPECTED_LOSS) == 0u) &&
+                            (stop == 0u)) ? 1u : 0u;
+}
+
+/* --------------------------------------------------------------------------
+ * 无线命令解析： P,key,value / S / R
  * ------------------------------------------------------------------------ */
 static uint8_t parse_float(const char **pp, float *out)
 {
@@ -124,111 +255,6 @@ static uint8_t parse_float(const char **pp, float *out)
     return 1;
 }
 
-static uint8_t parse_uint(const char **pp, uint32_t *out)
-{
-    const char *p;
-    uint32_t val;
-    uint8_t has;
-
-    p   = *pp;
-    val = 0;
-    has = 0;
-
-    while (*p == ' ') {
-        p++;
-    }
-    while (*p >= '0' && *p <= '9') {
-        val = val * 10u + (uint32_t)(*p - '0');
-        p++;
-        has = 1;
-    }
-    if (!has) {
-        return 0;
-    }
-    *out = val;
-    *pp  = p;
-    return 1;
-}
-
-/* 跳过一个字段（到下一个逗号或行尾） */
-static void skip_field(const char **pp)
-{
-    const char *p;
-
-    p = *pp;
-    while ((*p != '\0') && (*p != ',')) {
-        p++;
-    }
-    if (*p == ',') {
-        p++;
-    }
-    *pp = p;
-}
-
-/* --------------------------------------------------------------------------
- * 视觉帧解析： V,dev,flags,seq
- * ------------------------------------------------------------------------ */
-static void handle_vision_line(void)
-{
-    const char *p;
-    float   dev;
-    uint32_t flags;
-    uint32_t seq;
-    uint8_t  seq_ok;
-
-    p = s_line_vision;
-
-    while (*p == ' ') {
-        p++;
-    }
-    if ((p[0] != 'V') || (p[1] != ',')) {
-        return;   /* 不认识的帧直接丢弃 */
-    }
-    p += 2;
-
-    if (!parse_float(&p, &dev)) {
-        return;
-    }
-    skip_field(&p);
-
-    flags = 0u;
-    (void)parse_uint(&p, &flags);
-    skip_field(&p);
-
-    seq    = 0u;
-    seq_ok = parse_uint(&p, &seq);
-
-    if ((flags & VISION_FLAG_VALID) == 0u) {
-        /* 元素标志可能有效但偏差不可信：只更新标志与时间戳，偏差沿用上一帧 */
-        s_vision.flags    = (uint8_t)flags;
-        s_vision.stamp_ms = HAL_GetTick();
-        return;
-    }
-
-    if (dev > VISION_DEV_MAX) {
-        dev = VISION_DEV_MAX;
-    } else if (dev < -VISION_DEV_MAX) {
-        dev = -VISION_DEV_MAX;
-    }
-
-    if (s_have_frame && seq_ok) {
-        uint8_t expect = (uint8_t)((s_vision.seq + 1u) & 0xFFu);
-        if ((uint8_t)seq != expect) {
-            s_vision.drops++;
-        }
-    }
-
-    s_vision.dev      = dev;
-    s_vision.flags    = (uint8_t)flags;
-    s_vision.seq      = (uint8_t)seq;
-    s_vision.stamp_ms = HAL_GetTick();
-    s_vision.frames++;
-    s_have_frame = 1;
-}
-
-/* --------------------------------------------------------------------------
- * 无线命令解析： P,key,value / S / R
- * ------------------------------------------------------------------------ */
 static void handle_debug_line(void)
 {
     const char *p;
@@ -271,25 +297,25 @@ static void handle_debug_line(void)
 }
 
 /* --------------------------------------------------------------------------
- * 把环形缓冲里的字节拼成行：返回 1 表示拼好了一条完整行（已补 '\0'）
+ * 把调试口的字节拼成行：返回 1 表示拼好了一条完整行（已补 '\0'）
  * ------------------------------------------------------------------------ */
-static uint8_t poll_ring(Comm_Ring *ring, char *line, uint16_t *len, uint16_t max_len)
+static uint8_t poll_debug_line(void)
 {
     uint8_t byte;
 
-    while (ring_get(ring, &byte)) {
+    while (ring_get(&s_ring_debug, &byte)) {
         if (byte == '\n') {
-            line[*len] = '\0';
+            s_line_debug[s_line_debug_len] = '\0';
             return 1u;
         }
         if (byte == '\r') {
             continue;
         }
-        if (*len < (uint16_t)(max_len - 1u)) {
-            line[*len] = (char)byte;
-            (*len)++;
+        if (s_line_debug_len < (uint16_t)(COMM_LINE_MAX - 1u)) {
+            s_line_debug[s_line_debug_len] = (char)byte;
+            s_line_debug_len++;
         } else {
-            *len = 0;   /* 超长行：丢掉重来，防止脏数据把缓冲区搞乱 */
+            s_line_debug_len = 0;   /* 超长行：丢掉重来，防止脏数据把缓冲区搞乱 */
         }
     }
     return 0u;
@@ -302,18 +328,13 @@ void Comm_Init(void)
 {
     ring_reset(&s_ring_vision);
     ring_reset(&s_ring_debug);
-    s_line_vision_len = 0;
-    s_line_debug_len  = 0;
-    s_have_frame = 0;
-    s_tune_pending = 0;
-    s_command = 0;
+    s_line_debug_len = 0;
+    s_tune_pending   = 0;
+    s_command        = 0;
+    s_fb_seq         = 0;
 
-    s_vision.dev      = 0.0f;
-    s_vision.flags    = 0u;
-    s_vision.seq      = 0u;
-    s_vision.stamp_ms = 0u;
-    s_vision.frames   = 0u;
-    s_vision.drops    = 0u;
+    memset(&s_vision, 0, sizeof(s_vision));
+    (void)gl_vision_receiver_init(&s_rx, (uint32_t)VISION_TIMEOUT_MS);
 
     NEUQ_Uart_init(COMM_VISION_UART, COMM_VISION_BAUD);
     NEUQ_Uart_init(COMM_DEBUG_UART,  COMM_DEBUG_BAUD);
@@ -334,11 +355,20 @@ void Comm_OnByteDebug(uint8_t byte)
 
 void Comm_Poll(void)
 {
-    while (poll_ring(&s_ring_vision, s_line_vision, &s_line_vision_len, COMM_LINE_MAX)) {
-        handle_vision_line();
-        s_line_vision_len = 0;
+    uint8_t  byte;
+    uint32_t now;
+
+    now = HAL_GetTick();
+
+    /* 视觉口：字节直接进协议解析器，凑够一帧且 CRC/seq 通过才更新快照 */
+    while (ring_get(&s_ring_vision, &byte)) {
+        if (gl_vision_receiver_push(&s_rx, byte, now)) {
+            vision_take(&s_rx.latest, now);
+        }
     }
-    while (poll_ring(&s_ring_debug, s_line_debug, &s_line_debug_len, COMM_LINE_MAX)) {
+
+    /* 调试口：仍然是 ASCII 行 */
+    while (poll_debug_line()) {
         handle_debug_line();
         s_line_debug_len = 0;
     }
@@ -346,26 +376,83 @@ void Comm_Poll(void)
 
 uint8_t Comm_VisionIsFresh(uint32_t now_ms)
 {
-    if (!s_have_frame) {
-        return 0;
-    }
-    if ((now_ms - s_vision.stamp_ms) > VISION_TIMEOUT_MS) {
-        return 0;
-    }
-    return 1;
+    GlWireMessage probe;
+
+    /* get_message 同时检查：接收超时、age_ms 过期、age_ms 饱和（FFFE） */
+    return gl_vision_receiver_get_message(&s_rx, now_ms, &probe) ? 1u : 0u;
 }
 
 uint32_t Comm_VisionAgeMs(uint32_t now_ms)
 {
-    if (!s_have_frame) {
+    uint32_t age;
+
+    if (!s_rx.have_message) {
         return 0xFFFFFFFFu;
     }
-    return now_ms - s_vision.stamp_ms;
+    age = now_ms - s_rx.last_new_frame_ms;
+    if ((s_rx.latest.age_ms != GL_WIRE_AGE_UNKNOWN) &&
+        (s_rx.latest.age_ms != GL_WIRE_AGE_SATURATED)) {
+        age += (uint32_t)s_rx.latest.age_ms;
+    }
+    return age;
 }
 
 const VisionFrame *Comm_GetVision(void)
 {
     return &s_vision;
+}
+
+uint8_t Comm_GetPoint(float *forward_m, float *left_m)
+{
+    if ((forward_m == 0) || (left_m == 0)) {
+        return 0u;
+    }
+    if (Comm_VisionIsFresh(HAL_GetTick()) == 0u) {
+        return 0u;
+    }
+    if (s_vision.point_valid == 0u) {
+        return 0u;
+    }
+    *forward_m = (float)s_vision.xP_mm / 1000.0f;
+    *left_m    = (float)s_vision.yP_mm / 1000.0f;
+    return 1u;
+}
+
+void Comm_SendFeedback(uint8_t lap, int32_t distance_mm, float yaw_rad, float speed_cm_s)
+{
+    GlFeedbackMessage m;
+    uint8_t bytes[GL_FEEDBACK_WIRE_SIZE];
+    float   mmps;
+
+    memset(&m, 0, sizeof(m));
+    m.sequence = s_fb_seq;
+    s_fb_seq   = (uint16_t)(s_fb_seq + 1u);
+
+    m.flags = 0x01u;                     /* bit0：运动量有效 */
+    if (lap > 0u) {
+        m.lap   = (uint16_t)lap;
+        m.flags |= 0x02u;                /* bit1：圈数有效 */
+    }
+    m.distance_mm = distance_mm;
+
+    /* 航向：板上 IMU 的 yaw 已是左转为正，与协议一致，只换单位 */
+    m.yaw_mrad = (int32_t)(yaw_rad * 1000.0f);
+
+    /* 车速：cm/s → mm/s，int16 饱和，避免高速时回绕成负值 */
+    mmps = speed_cm_s * 10.0f;
+    if (mmps > 32000.0f) {
+        mmps = 32000.0f;
+    } else if (mmps < -32000.0f) {
+        mmps = -32000.0f;
+    }
+    m.speed_mmps = (int16_t)mmps;
+
+    /* 采样后立即编码发送，所以年龄恒为 0（香橙派侧 >200 ms 会丢弃反馈） */
+    m.sample_age_ms = 0u;
+
+    if (gl_feedback_encode(&m, bytes)) {
+        NEUQ_Uart_write_data(COMM_VISION_UART, bytes, GL_FEEDBACK_WIRE_SIZE);
+    }
 }
 
 void Comm_SendText(const char *text)

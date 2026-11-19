@@ -122,7 +122,7 @@ float LineFeed_UpdateScaled(float dev, float v_cm_s, float dt, float gain_scale)
     max_i = (s_dir_pid->Ki > 1e-6f) ? (LINE_I_OUT_MAX / s_dir_pid->Ki) : 0.0f;
 
     /* 目标 0、测量 dev：dev>0 → Ek<0 → ω<0（右转） */
-    omega = Unclipped_Positional_ PID(s_dir_pid, 0.0f, s_dev_filt, max_i);
+    omega = Unclipped_Positional_PID(s_dir_pid, 0.0f, s_dev_filt, max_i);
 
     /* ω 限幅：低速受 OMEGA_MAX，高速受侧向加速度约束 */
     speed_for_limit = (BOARD_ABS(v_cm_s) > 10.0f) ? BOARD_ABS(v_cm_s) : 10.0f;

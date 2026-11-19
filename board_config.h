@@ -165,13 +165,30 @@
 #define YAW_OMEGA_MAX               3.5f
 
 /*==============================================================================
- * 7. 视觉偏差输入（UART4 / 香橙派）
+ * 7. 视觉输入（UART4 / 香橙派，comm/gl_* 二进制 29 字节帧）
+ *
+ *   M1 之后视觉口不再是 ASCII "V,dev,flags,seq"，而是 comm/PROTOCOL.md 的
+ *   预瞄点协议。本节的 dev 相关宏只用于把 yP 换算成旧外环要的归一化偏差，
+ *   M3 接入纯追踪（kappa = 2·yP/(xP²+yP²)）后 dev 只作调试量。
  *============================================================================*/
-#define VISION_DEV_MAX              100.0f       /* 协议约定归一化偏差 ±100 */
-#define VISION_DEV_INVERT           0            /* 1 = 取反（图像组给反了才改） */
-#define VISION_TIMEOUT_MS           120          /* 超过该时间没收到帧视为丢线 */
+#define VISION_DEV_MAX              100.0f       /* 归一化偏差量程 ±100 */
+#define VISION_DEV_INVERT           0            /* 1 = dev 取反（实测方向反了才改） */
+#define VISION_HALF_TRACK_MM        225.0f       /* dev 换算基准：45 cm 赛道的半宽 */
+
+/** 视觉新鲜度阈值（ms）。
+  * ⚠ 判据是"本地接收间隔 + 帧自身 age_ms < 本值"，不是只看接收间隔。
+  *   所以它必须 > (相机最大 age_ms + 一帧周期)，否则会出现"明明在收帧
+  *   却一直判丢线、按发车键没反应"的假故障。实测 age_ms 65 ms、帧率 50 Hz
+  *   时，120 ms 够用；若图像组那边延迟偏高，先把这里放到 200 ms 再压延迟。 */
+#define VISION_TIMEOUT_MS           120
 #define VISION_HOLD_MS              180          /* 丢线后沿用上一帧偏差的最长时间 */
 #define VISION_LOST_STOP_MS         1200         /* 丢线超过该时间：停车报警 */
+
+/** 反向 TYPE=03 反馈周期（ms）。
+  * 24 字节 @115200 = 87 µs/字节 ≈ 2.1 ms 阻塞发送（库是 TXE 忙等，非中断/DMA），
+  * 50 Hz 约占主循环 10%，不挤占 10 ms 控制中断。若发现主循环被拖慢，
+  * 先降到 40 ms（25 Hz），香橙派侧只要求 sample_age < 200 ms。 */
+#define FEEDBACK_PERIOD_MS          20U
 
 /*==============================================================================
  * 8. 赛道与元素参数（依据赛题说明初版）
@@ -216,7 +233,7 @@
 
 /** 调试波形（VOFA+ JustFloat）发送周期与通道数 */
 #define DEBUG_STREAM_PERIOD_MS      50U
-#define DEBUG_STREAM_CHANNELS       8
+#define DEBUG_STREAM_CHANNELS       10
 
 /*==============================================================================
  * 10. 按键 / 灯 / 蜂鸣器 / 电池（NEUQ_GPIO / NEUQ_PWM / NEUQ_ADC）

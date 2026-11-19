@@ -3,6 +3,7 @@
 > 适用平台：NEUQ STM32F407VET6 开源库（EIDE + ARMCC5 / AC5）
 > 依据文档：《校赛控制组_引脚配置与模块分工》（2025-10-24 原理图）、《NEUQ智能车实验室_校赛赛题说明（初版）》
 > 本版范围：**串级 PID + 电机驱动 + 编码器测速 + 轮速闭环 + 基础巡线 + 十字 + 环岛 + 160 cm 断路**
+> M1 增量：视觉口已从 ASCII 换成 `comm/` 的 29 字节二进制协议，并打通反向 TYPE=03 圈数回传（见第 5 节）
 > 明确不做：三色路障、6×6 数独、软件盲盒（接口已留，见第 8 节）
 >
 > **设计原则：外设一律用 `NEUQ_lib` 的封装，库没提供的（速度里程换算、差速解算、赛道状态机、协议解析）才自己写。**
@@ -45,7 +46,8 @@
 | `wheel_speed.c/h` | **内环**：库 `IncrementalPID` 两侧独立 PI | `WheelSpeed_Update()/WheelSpeed_SetTargets()` |
 | `chassis.c/h` | 差速解算 + 目标加速度限幅 | `Chassis_Split/Chassis_Apply` |
 | `line_follow.c/h` | **外环**：库 `pid_value`，偏差→ω；直行保航向 | `LineFeed_Update/LineFeed_YawHold` |
-| `comm.c/h` | 视觉帧解析（UART_3）+ 无线调参（UART_0）+ VOFA 波形 | `Comm_Poll/Comm_GetVision` |
+| `comm.c/h` | 视觉帧解析（UART_3，二进制 29 B）+ 无线调参（UART_0）+ VOFA 波形 + TYPE=03 反馈 | `Comm_Poll/Comm_GetVision/Comm_GetPoint/Comm_SendFeedback` |
+| `../comm/gl_*` | **协议层**（与图像组共用的同一份源码，不要复制） | `gl_wire_*` / `gl_vision_receiver_*` / `gl_feedback_*` |
 | `imu.c/h` | 陀螺航向积分 + 静止零偏自校准 | `IMU_GetYawRad/IMU_GetYawRate` |
 | `race.c/h` | **赛道状态机**：巡线/十字/环岛/断路/停车 | `Race_Update(dt)` |
 | `board_io.c/h` | `NEUQ_GPIO`+`NEUQ_PWM`+`NEUQ_ADC`：按键、灯、蜂鸣器、电池 | `BoardIO_WasPressed` |
@@ -168,38 +170,50 @@ D 项     = Kd × (Ek-Ek1)  ← 不除 dt
 
 物理层：UART4，PC10=STM32_TX，PC11=STM32_RX，**115200 8N1**，共地。
 
+帧格式以 `comm/PROTOCOL.md` 为准（29 字节二进制，TYPE=01）。协议实现**直接复用**
+`comm/` 目录里的三个文件，本工程不复制、不改写：
+
+```text
+comm/gl_protocol.h/.c            帧编解码 + CRC16/CCITT-FALSE + 字节流解析（含滑窗纠错）
+comm/gl_vision_receiver.h/.c     新鲜度（接收超时 + age_ms）+ seq 去重
+comm/gl_feedback_protocol.h/.c   反向 TYPE=03 运动/圈数回传
 ```
-V,<dev>,<flags>,<seq>\n
-```
 
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| `dev` | float | 归一化横向偏差，`-100.0 ~ +100.0`。**车相对赛道中心偏左为正**，即 `dev>0` 时要向右打舵。`|dev|=100` ≈ 半个赛道宽（22.5 cm） |
-| `flags` | int | 位标志，见下表 |
-| `seq` | int | 0~255 循环，主控只用来统计丢帧 |
+| 方向 | 帧 | 内容 |
+|------|----|------|
+| 派 → 车 | TYPE=01，29 B | 预瞄点 xP/yP(mm，后轴坐标) + gap/cross/circle 状态 + 路障颜色/状态/标志/侧向/限速/距离/停稳时长 + age_ms |
+| 车 → 派 | TYPE=03，24 B | 圈数 lap + 里程 mm + 航向 mrad + 车速 mmps + 采样年龄 |
 
-`flags` 位定义：
+关键约定：
 
-| 位 | 值 | 名称 | 含义 |
-|----|-----|------|------|
-| 0 | 0x01 | VALID | 本帧有效，**必须置位**，否则整帧忽略 |
-| 1 | 0x02 | CROSS | 十字路口 |
-| 2 | 0x04 | RING_IN | 即将进环岛（进环方向由 `dev` 符号给出） |
-| 3 | 0x08 | RING_OUT | 已到环岛出口 |
-| 4 | 0x10 | GAP | 160 cm 断路（无白色赛道） |
-| 5 | 0x20 | LINE | 正常赛道可信 |
-| 6 | 0x40 | STOP_MARK | 停车标志 |
-| 7 | 0x80 | 保留 | |
+- **坐标**：xP 前向、yP 左向，都是"后轴中点 → 预瞄点"，单位 mm；只有 `flags.bit0=1` 才有 P。
+- **age_ms**：相机帧开始到串口首次写出的毫秒数，`FFFF` = 未知、`FFFE` = 过旧。
+  车侧新鲜度 = 本地接收间隔 + age_ms < `VISION_TIMEOUT_MS`（120 ms）。
+- **停车优先级**：`obstacle_flags.STOP` 一律执行；`BLOCKED` **只在 `ACTIVE=1` 时**执行
+  ——否则图像侧一个瞬时的 BLOCKED 就能把正常的一圈停死。
+- **圈数必须回传**：图像侧路障状态机的 `RED_BRAKE`/`RED_WAIT` 需要"第几圈"，
+  而这个量只有主板有。`control.c` 的 `control_send_feedback()` 以 50 Hz 发 TYPE=03。
+- **dev 只是兼容量**：`comm.c` 把 yP 换算成旧外环要的归一化偏差
+  `dev = -yP × 100 / 225`（车偏左为正，225 mm = 半赛道宽）。
+  M3 换成纯追踪（`kappa = 2·yP/(xP²+yP²)`）后 dev 只作调试量。
 
-例：`V,-12.5,33,145` → 偏右 12.5%，flags=0x21（有效 + 正常赛道）。
+**已废弃、不要再用**：ASCII `V,<dev>,<flags>,<seq>`、TYPE=02 两包配对、
+19/20/21/28 字节帧。
 
-两条容错规则（主控侧已实现）：
-- 超过 `VISION_TIMEOUT_MS`（120 ms）没新帧 → 判丢线；
-- 置 `VALID` 为 0 但保留元素标志 → 只更新标志，偏差沿用上一帧（用于"看到十字但中心线不可信"）。
+### 5.1 状态位是怎么来的（`VisionFrame.flags`）
 
-**如果图像组给的方向反了**：把 `board_config.h` 里的 `VISION_DEV_INVERT` 改成 1，不要改算法。
-**如果图像组暂时给不出十字/环岛/断路标志**：断路可以用 `GAP_BY_ODOM_ENABLE=1` + `GAP_ODOM_START_CM`
-按里程触发兜底；十字/环岛没有里程兜底，必须靠视觉（赛题里位置固定但本版未标定具体坐标）。
+`race.c` / `line_follow.c` 还在用旧的 `VISION_FLAG_*`，但它们**不再由图像组直接给**，
+而是 `comm.c` 从二进制帧映射出来的：
+
+| 位 | 由什么映射 |
+|----|-----------|
+| `VALID` | `flags.bit0`（P 有效） |
+| `LINE` | P 有效 **且** 不在断路盲区 |
+| `CROSS` | `cross_state != CROSS_NONE` |
+| `RING_IN` | `circle_state != CIRCLE_NONE` |
+| `RING_OUT` | `circle_state ∈ {LEFT_OUT, RIGHT_OUT, LEFT_END, RIGHT_END}` |
+| `GAP` | `gap_state ∈ {CROSSING, EXIT_CONFIRM}` |
+| `STOP` | `obstacle_flags.STOP`，或（`ACTIVE` 且 `speed_limit==0`），或（`ACTIVE` 且 `BLOCKED`） |
 
 ---
 
@@ -245,16 +259,17 @@ V,<dev>,<flags>,<seq>\n
 
 ### 7.2 VOFA+ JustFloat（USART1）
 
-`Comm_SendJustFloat()` 每 50 ms 发一帧 8 通道，VOFA+ 选 **JustFloat** 协议，通道顺序：
+`Comm_SendJustFloat()` 每 50 ms 发一帧 **10 通道**，VOFA+ 选 **JustFloat** 协议，通道顺序：
 
 | ch | 含义 |
 |----|------|
 | 0 / 1 | 左轮 目标轮速 / 实测轮速（cm/s） |
 | 2 / 3 | 右轮 目标轮速 / 实测轮速（cm/s） |
-| 4 | 视觉偏差 dev |
+| 4 | 视觉偏差 dev（由 yP 换算） |
 | 5 | 外环输出 ω（rad/s） |
 | 6 | 航向 yaw（rad） |
 | 7 | 状态机状态（0~7 对应 `Race_StateName`） |
+| 8 / 9 | 预瞄点 xP / yP（mm）—— 联调新协议时主要看这两条 |
 
 ### 7.3 灯与蜂鸣器
 
@@ -286,10 +301,13 @@ V,<dev>,<flags>,<seq>\n
    库的预分频 = `84MHz/(freq×10000)`，`freq=20000` 时整除得 0，再 `−1` 会变成 `0xFFFF`，
    实际输出只剩几 Hz。`freq=8400` 时 TIM2 预分频 0、TIM8 预分频 1，两边都正好 84 MHz/10000。
    8.4 kHz 对直流电机完全够用，若以后想上更高频率，得先改库的 `NEUQ_PWM_init`。
-2. **三色路障（未做）**：现版本对路障一律"直接通过"。
+2. **三色路障（未做控制，但数据已到位）**：现版本对路障一律"直接通过"。
    - 绿障：规则一致；黄障：会被判 10 s 罚时（规则要求绕行）；红障：第一圈忽略，第二圈停 5 s 未做。
-   - 扩展点：`race.c` 增加 `RACE_STATE_BUMP`，颜色可复用 flags 的 bit7 或扩协议。
+   - M1 之后路障的颜色/状态/侧向/限速/停稳时长/距离**已经在 `VisionFrame` 里**，
+     `race.c` 只要加元素就能用，不必再改协议。
+   - 扩展点：`race.c` 增加 `RACE_STATE_BUMP`，配 M2 的三层状态机（Mode×Element×Motion）。
 3. **6×6 数独 / 软件盲盒（未做）**：`RACE_STATE_STOP` 之后留了 `#if RACE_RUN_SECOND_LAP` 的钩子。
+   注意赛题原文是"**跑完全程并停车后**"才拼接求解，跑动中只需采集，不要在车上做求解。
 4. **环岛进环方向判据**基于 `dev` 符号，第一次实测必须盯着看，反了改一个符号（第 6 节）。
 5. **电池分压比** `BATTERY_DIV_RATIO=11.0` 是估计值，按实物电阻改；不确定就把 `BATTERY_CHECK_ENABLE` 置 0。
 6. **底盘几何默认值**（轮径 6.5 cm、轮距 15 cm、编码器 1560 计数/圈）都是**待标定占位值**。
@@ -323,7 +341,9 @@ EIDE（VS Code）打开工程，目标 `NEUQ_STM32F407VET6_Opensource_Library`�
 代码为 C99 子集、不含 VLA、不用 `%f`（microlib），源码为 **UTF-8** 编码；
 若 Keil 里中文注释显示乱码，把 `Edit → Configuration → Encoding` 设为 `UTF-8` 即可，不影响编译。
 
-> `CODE/` 已经在 `.eide/eide.yml` 的 `srcDirs` 里，**新增 .c 不需要改工程文件**。
+> `CODE/` 和 `comm/` 都已经在 `.eide/eide.yml` 的 `srcDirs` 里（`comm/` 是
+> `../../comm`，从 `MDK-ARM/` 出发），**新增 .c 不需要改工程文件**。
+> `comm/` 同时加进 `incList`，所以 `#include "gl_protocol.h"` 直接可用。
 > 仓库自带的 `MDK-ARM/*.uvprojx` 是 CubeMX 生成的旧工程，里面没有 NEUQ 库和 User 文件，不要用它编译。
 
 ---
@@ -334,21 +354,62 @@ EIDE（VS Code）打开工程，目标 `NEUQ_STM32F407VET6_Opensource_Library`�
 并且**链接的是库里真实的 `NEUQ_PID.c`**（不是替身）：
 
 ```bat
-:: 任意 C 编译器都行，下面用 tcc（解压即用，几百 KB）
+:: 最省事：直接跑脚本（自动找 zig / gcc / tcc，产物放 %TEMP%，不会卡在应用控制策略上）
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1
+```
+
+手工编译也可以（注意：**必须把 `comm/` 的协议文件当作独立编译单元**，
+它们各有同名的 static 辅助函数，拼进同一个文件会重定义）：
+
+```bat
 set LIB=Library\NEUQ_lib
-tcc -run -I tests\host -I CODE -I %LIB%\NEUQ_lib_Driver -I %LIB%\NEUQ_lib_APP -I %LIB%\NEUQ_lib_Device -I %LIB%\NEUQ_lib_Debug tests\host\all.c
-tcc -run -I tests\host -I CODE -I %LIB%\NEUQ_lib_Driver -I %LIB%\NEUQ_lib_APP -I %LIB%\NEUQ_lib_Device -I %LIB%\NEUQ_lib_Debug tests\host\all_comm.c
+set INC=-I tests\host -I CODE -I ..\comm -I %LIB%\NEUQ_lib_Driver -I %LIB%\NEUQ_lib_APP -I %LIB%\NEUQ_lib_Device -I %LIB%\NEUQ_lib_Debug
+set COMM=..\comm\gl_protocol.c ..\comm\gl_vision_receiver.c ..\comm\gl_feedback_protocol.c
+
+gcc -std=c99 %INC% %COMM% tests\host\all_comm.c -o comm_test.exe
+:: tcc 不支持多文件 -run，用 gcc 或 zig cc（zig cc -std=c99 …）
 ```
 
 - `all.c`：34 项，状态机 + 外环（十字/环岛/断路/停车/丢线/方向符号）
-- `all_comm.c`：24 项，视觉帧与无线协议解析
+- `all_comm.c`：65 项，29 字节视觉帧（CRC/滑窗/seq/age）、状态位映射、
+  路障停车策略、TYPE=03 反馈、无线协议、JustFloat
 
 `tests/` 不在 EIDE 的 `srcDirs` 里，不会被编进固件。细节见 `tests/README.md`。
 
 本版交付前已经跑过：
 
-- `CODE/` 下 11 个 .c **全部对着真实库头文件编译通过**（`-Wall` 无告警）——
+- `CODE/` 下 11 个 .c **全部对着真实库头文件编译通过**（`-Wall -Wextra` 无告警）——
   也就是说 `NEUQ_PWM/Encoder/GPIO/ADC/PID/UART/PIT/MPU6050` 的每个调用签名都被编译器检查过；
-- 上面两套回归共 **58 项断言全部通过**。
+- 上面两套回归共 **99 项断言全部通过**。
   其中"环岛累计转角"一项曾经用 `wrap_pi(当前-入环)` 直接相减，转过 180° 后差值被卷回负值，
   导致永远到不了 320°、只能靠超时退出，是这套测试抓出来并修掉的。
+
+---
+
+## 12. 变更记录
+
+### M1（协议对齐）—— 本次
+
+1. **视觉口换成 `comm/` 的 29 字节二进制协议**（旧的 ASCII `V,dev,flags,seq` 已删除）。
+   `comm/` 三个协议文件以独立编译单元接入，`srcDirs`/`incList` 各加一条 `../../comm`。
+2. **新增反向 TYPE=03 反馈**（`Comm_SendFeedback`，50 Hz，主循环发送）：
+   圈数/里程/航向/车速回传给香橙派。**这是图像侧红障第二圈逻辑的前提**，不是可选项。
+3. **`VisionFrame` 扩成协议全量字段**，并保留 `dev`/`flags` 两个兼容量，
+   使 `race.c` / `line_follow.c` 零改动即可跑在新协议上（"换协议"和"换控制器"分开验证）。
+4. **停车策略明确化**：`STOP` 一律执行；`BLOCKED` 只在路障 `ACTIVE=1` 时执行。
+5. **丢线判据加强**：新鲜度不再只看"最近有没有收到"，而是
+   `本地接收间隔 + 帧自身 age_ms < 120 ms`，能挡住相机/链路缓存的旧图。
+6. **VOFA 从 8 通道扩到 10 通道**，新增 xP/yP（mm），联调新协议时直接看这两条。
+7. **修了一个编译错误**：`line_follow.c:125` 的宏名被空格拆成
+   `Unclipped_Positional_ PID(...)`，整个工程编译不过。已改为 `Unclipped_Positional_PID`。
+
+### 联调前必做（M1 验收清单）
+
+1. 图像组确认发送的是 **29 字节 TYPE=01**（不是旧 ASCII、不是 19/20/21/28 字节），
+   且 `xP_mm` 用的是**后轴坐标系**（`--reference-forward-mm` / `--reference-left-mm` 标定过）。
+2. 架空跑一遍：VOFA 的 ch8/ch9 应该看到 xP 随速度变化、yP 随打舵变化；
+   ch4 的 dev 与 ch9 的 yP **符号相反**（`dev = -yP×0.444`）。
+3. 用串口助手确认主板每 20 ms 发一帧 `AA 55 03 12 ...`（24 字节），
+   香橙派侧 `receive_feedback()` 能解出 `lap=0/1`。
+4. 把车轮悬空转一圈看 `frames` 是否稳定增长、`drops` 是否长期为 0；
+   `drops` 一直涨 = 波特率/接线/优先级问题，先解决再上车。

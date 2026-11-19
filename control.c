@@ -31,6 +31,7 @@
 static volatile uint32_t s_tick_count = 0;
 static volatile uint8_t  s_tick_flag = 0;
 static uint32_t s_debug_last_ms = 0;
+static uint32_t s_feedback_last_ms = 0;
 
 /* 现场可调的三个外环倍数 */
 static float s_kp_scale = 1.0f;
@@ -150,11 +151,42 @@ static void control_handle_serial(void)
 }
 
 /* ==========================================================================
- * VOFA+ 波形：8 通道 JustFloat
+ * 反向反馈 TYPE=03：把 (圈数, 里程, 航向, 车速) 回传给香橙派
+ *
+ *   为什么必须有：图像侧路障状态机的 RED_BRAKE / RED_WAIT 需要知道"第几圈"，
+ *   而圈数只有主板有。不回传 ⇒ 红障第二圈停车永远触发不了。
+ *   周期 FEEDBACK_PERIOD_MS（20 ms / 50 Hz），放在主循环而不是中断里。
+ * ======================================================================== */
+static void control_send_feedback(void)
+{
+    uint32_t now;
+    int32_t  dist_mm;
+    float    dist_cm;
+    float    speed_cm_s;
+
+    now = HAL_GetTick();
+    if ((now - s_feedback_last_ms) < FEEDBACK_PERIOD_MS) {
+        return;
+    }
+    s_feedback_last_ms = now;
+
+    dist_cm = Encoder_GetDistAvg();
+    if (dist_cm > 2147483.0f) {
+        dist_cm = 2147483.0f;          /* int32 毫米上限，防止溢出 */
+    }
+    dist_mm = (int32_t)(dist_cm * 10.0f);
+    speed_cm_s = (Encoder_GetSpeedL() + Encoder_GetSpeedR()) * 0.5f;
+
+    Comm_SendFeedback(Race_GetLap(), dist_mm, IMU_GetYawRad(), speed_cm_s);
+}
+
+/* ==========================================================================
+ * VOFA+ 波形：10 通道 JustFloat
  *   ch0/1 目标轮速 / 实测轮速（左）
  *   ch2/3 目标轮速 / 实测轮速（右）
- *   ch4   视觉偏差    ch5 外环 ω
- *   ch6   航向(rad)   ch7 状态机状态
+ *   ch4   视觉偏差 dev    ch5 外环 ω
+ *   ch6   航向(rad)       ch7 状态机状态
+ *   ch8   预瞄点 xP(mm)   ch9 预瞄点 yP(mm)
  * ======================================================================== */
 static void control_debug_stream(void)
 {
@@ -179,6 +211,8 @@ static void control_debug_stream(void)
     ch[5] = LineFeed_GetOmega();
     ch[6] = IMU_GetYawRad();
     ch[7] = (float)Race_GetState();
+    ch[8] = (float)Comm_GetVision()->xP_mm;
+    ch[9] = (float)Comm_GetVision()->yP_mm;
 
     Comm_SendJustFloat(ch, DEBUG_STREAM_CHANNELS);
 }
@@ -242,6 +276,7 @@ void Control_Loop(void)
     IMU_Poll();         /* 陀螺读取 + 航向积分（内部 200 Hz 限速） */
     Alarm_Poll();       /* 故障闪烁与蜂鸣 */
     control_handle_serial();
+    control_send_feedback();   /* 50 Hz 回传圈数/里程/航向给图像侧 */
 
     if (Control_TakeTick()) {
         Race_Update(CONTROL_DT_S);   /* 状态机推进 + 下发轮速目标 */

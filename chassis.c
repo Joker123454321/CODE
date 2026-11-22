@@ -1,7 +1,18 @@
 /**
   ******************************************************************************
   * @file    chassis.c
-  * @brief   差速解算 + 加速度限幅
+  * @brief   差速解算 + 差速饱和回退 + 加速度限幅
+  *
+  *          差速模型：vL = v - B·ω/2，vR = v + B·ω/2（ω 左转为正）
+  *
+  *          **差速饱和回退（M3 新增）**：
+  *            旧版只对每侧单独限幅。当 |v ± Bω/2| 顶到 SPEED_MAX 时，
+  *            被削掉的是"轮速差"，也就是 ω 被悄悄改小 —— 外环以为自己
+  *            在按 ω 转弯，实际转弯半径变大，环岛和绕障会"转不过去"。
+  *            现在的顺序是：**先保 ω，再降 v**：
+  *              需要的轮速差半幅 need = |ω|·B/2
+  *                need > SPEED_MAX          → 先限 ω（已经到几何极限）
+  *                |v| > SPEED_MAX - need    → 把 |v| 压下来，ω 一点不动
   ******************************************************************************
   */
 #include "board_config.h"
@@ -62,11 +73,34 @@ void Chassis_Apply(float v_cm_s, float omega_rad_s, float dt,
     float left;
     float right;
     float step;
+    float half_b;
+    float need;
+    float headroom;
+    float v_abs;
 
     if (dt <= 0.0f) {
         dt = CONTROL_DT_S;
     }
     step = ACC_LIMIT_CM_S2 * dt;
+
+    /* ---------- 差速饱和回退：先保 ω，再降 v ---------- */
+    half_b = TRACK_WIDTH_CM * 0.5f;
+    need = BOARD_ABS(omega_rad_s) * half_b;
+
+    if (need > SPEED_MAX_CM_S) {
+        /* 轮速差本身已经超出量程：连 v=0 都装不下，只能限 ω */
+        omega_rad_s = BOARD_SIGN(omega_rad_s) * (SPEED_MAX_CM_S / half_b);
+        need = SPEED_MAX_CM_S;
+    }
+
+    headroom = SPEED_MAX_CM_S - need;
+    if (headroom < 0.0f) {
+        headroom = 0.0f;
+    }
+    v_abs = BOARD_ABS(v_cm_s);
+    if (v_abs > headroom) {
+        v_cm_s = BOARD_SIGN(v_cm_s) * headroom;
+    }
 
     Chassis_Split(v_cm_s, omega_rad_s, &left, &right);
 

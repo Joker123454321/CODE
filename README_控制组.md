@@ -2,9 +2,11 @@
 
 > 适用平台：NEUQ STM32F407VET6 开源库（EIDE + ARMCC5 / AC5）
 > 依据文档：《校赛控制组_引脚配置与模块分工》（2025-10-24 原理图）、《NEUQ智能车实验室_校赛赛题说明（初版）》
-> 本版范围：**串级 PID + 电机驱动 + 编码器测速 + 轮速闭环 + 基础巡线 + 十字 + 环岛 + 160 cm 断路**
-> M1 增量：视觉口已从 ASCII 换成 `comm/` 的 29 字节二进制协议，并打通反向 TYPE=03 圈数回传（见第 5 节）
-> 明确不做：三色路障、6×6 数独、软件盲盒（接口已留，见第 8 节）
+> 本版范围：**串级 PID + 电机驱动 + 编码器测速 + 轮速闭环 + 巡线 + 十字 + 环岛 + 160 cm 断路**
+> M1：视觉口换成 `comm/` 的 29 字节二进制协议，打通反向 TYPE=03 圈数回传（第 5 节）
+> M2：状态机拆成 **Mode × Element × Motion** 三层 + 元素表驱动（第 6 节）
+> M3：外环换成 **纯追踪 + 曲率前馈 + 延迟补偿 + 曲率限速**；差速饱和改"先保 ω 再降 v"；外环进中断（第 3 节）
+> 明确不做：三色路障绕行、6×6 数独求解、软件盲盒（数据接口已到位，见第 8 节）
 >
 > **设计原则：外设一律用 `NEUQ_lib` 的封装，库没提供的（速度里程换算、差速解算、赛道状态机、协议解析）才自己写。**
 
@@ -44,12 +46,15 @@
 | `motor.c/h` | `NEUQ_PWM`+`NEUQ_GPIO`：有符号量 → 方向 + 占空比 | `Motor_Init/Motor_Set` |
 | `encoder.c/h` | `NEUQ_Encoder` + 位置差分 → 轮速/里程 | `Encoder_Update(dt)/Encoder_GetSpeedL()` |
 | `wheel_speed.c/h` | **内环**：库 `IncrementalPID` 两侧独立 PI | `WheelSpeed_Update()/WheelSpeed_SetTargets()` |
-| `chassis.c/h` | 差速解算 + 目标加速度限幅 | `Chassis_Split/Chassis_Apply` |
-| `line_follow.c/h` | **外环**：库 `pid_value`，偏差→ω；直行保航向 | `LineFeed_Update/LineFeed_YawHold` |
+| `chassis.c/h` | 差速解算 + **差速饱和回退（先保 ω 再降 v）** + 目标加速度限幅 | `Chassis_Split/Chassis_Apply` |
+| `pursuit.c/h` | **M3 纯追踪**：延迟补偿 → κ → 曲率限速 → 前馈 ω → 角速度环 | `Pursuit_Step/Pursuit_Reset` |
+| `motion.c/h` | **M2 运动原语层**：`PATH / YAW_HOLD / STOP`，唯一的 (v, ω) 出口 | `Motion_FollowPath/Motion_YawHold/Motion_Stop` |
+| `line_follow.c/h` | 保航向 PID（`YAW_HOLD` 用）+ `PURSUIT_ENABLE=0` 时的旧外环兜底 | `LineFeed_YawHold/LineFeed_UpdateScaled` |
 | `comm.c/h` | 视觉帧解析（UART_3，二进制 29 B）+ 无线调参（UART_0）+ VOFA 波形 + TYPE=03 反馈 | `Comm_Poll/Comm_GetVision/Comm_GetPoint/Comm_SendFeedback` |
 | `../comm/gl_*` | **协议层**（与图像组共用的同一份源码，不要复制） | `gl_wire_*` / `gl_vision_receiver_*` / `gl_feedback_*` |
+| `gl_*_port.c` | 上述协议文件的**编译入口**，每个文件只有一行 `#include`（原因见第 10 节） | — |
 | `imu.c/h` | 陀螺航向积分 + 静止零偏自校准 | `IMU_GetYawRad/IMU_GetYawRate` |
-| `race.c/h` | **赛道状态机**：巡线/十字/环岛/断路/停车 | `Race_Update(dt)` |
+| `race.c/h` | **决策层**：Mode × Element × Motion，元素表驱动 | `Race_Update(dt)` / `Race_GetMode/Element` |
 | `board_io.c/h` | `NEUQ_GPIO`+`NEUQ_PWM`+`NEUQ_ADC`：按键、灯、蜂鸣器、电池 | `BoardIO_WasPressed` |
 | `alarm.c/h` | 故障码、闪烁与蜂鸣、触发停车 | `Alarm_Raise/Alarm_IsActive` |
 | `control.c/h` | 顶层调度：初始化顺序、10 ms 中断、主循环 | `Control_Init/Control_TickIsr/Control_Loop` |
@@ -86,46 +91,57 @@
 
 ---
 
-## 3. 控制结构：串级 PID（两级都用库的 PID）
+## 3. 控制结构：纯追踪（外环）+ 轮速环（内环）
 
 ```
-                    ┌──── 外环 100 Hz（主循环）───────────────────────┐
-  视觉偏差 dev ──► 低通 ──► 库 pid_value + Unclipped_Positional_PID ──► ω
-                    │        （增益随车速调度，ω 再受侧向加速度限幅）    │
-                    └────────────────────────────────────────────────────┘
-                                     │
-                        chassis.c  差速解算
-                        vL = v - B·ω/2 ,  vR = v + B·ω/2
-                                     │
-                    ┌──── 内环 100 Hz（TIM6 中断）────────────────────┐
-                    │ 库 IncrementalPID_Update(stra_speed_wheel_1, …) │
-                    │   左：Δpwm = Kp·Δe + Ki·e → pwm += Δpwm → 限幅  │
-                    │   右：同上（两路完全独立）                       │
-                    └────────────────────────────────────────────────┘
-                                     │
-                          motor.c → NEUQ_PWM_set_duty + 方向脚
-                                     ▲
-                     encoder.c ← NEUQ_Encoder_Read 位置差分
+ 图像组预瞄点 (xP, yP)[mm] + age_ms
+        │
+        ▼  pursuit.c ——— 外环，严格 100 Hz（TIM6 中断里）
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 1) 延迟补偿：用车体在 age 内的平移 v·Δt 和旋转 ω·Δt，        │
+  │              把预瞄点重新表达到"当前车体系"                   │
+  │ 2) 曲率     ：κ = 2·yP' / (xP'² + yP'²)          [1/m]       │
+  │ 3) 曲率限速 ：v = min(v_nom, √(a_lat·100 / κ))    [cm/s]     │
+  │ 4) 前馈     ：ω_ff = (v/100)·κ                   [rad/s]     │
+  │ 5) 角速度环 ：ω = ω_ff + Kp·(ω_ff-ω_meas) + Ki∫  ← 用陀螺阻尼 │
+  │ 6) ω 限幅   ：|ω| ≤ a_lat/v 且 ≤ OMEGA_MAX                   │
+  └──────────────────────────────────────────────────────────────┘
+        │ (v, ω)
+        ▼  chassis.c ——— 差速饱和回退：先保 ω，再降 v
+  vL = v - B·ω/2 ,  vR = v + B·ω/2      （饱和时按 |ω| 反推允许的 v）
+        │
+        ▼  wheel_speed.c ——— 内环，同节拍 100 Hz
+  库 IncrementalPID：Δpwm = Kp·Δe + Ki·e → pwm += Δpwm → 限幅
+        │
+        ▼  motor.c → NEUQ_PWM_set_duty + 方向脚
+           encoder.c ← NEUQ_Encoder_Read 位置差分（反馈）
 ```
 
-**为什么是两级**
-- 外环管"往哪走"：偏差 → 角速度，响应慢（视觉 40~100 Hz），带宽低，允许积分。
-- 内环管"走多快"：轮速 → 占空比，响应快（10 ms），把电池电压下降、地面摩擦变化、左右电机差异全部吃掉。
+**为什么这样分**
+- **外环管"往哪走"**：几何 + 前馈。视觉 40~100 Hz，本身慢，所以**能前馈的全前馈**，
+  PID 只修残差（`ω_ff` 由曲率直接算出，弯道不用等积分建立）。
+- **内环管"走多快"**：轮速 → 占空比，10 ms，把电池电压、地面摩擦、左右电机差异全吃掉。
+- **两个环同一个节拍**：`CONTROL_RACE_IN_ISR=1` 时 `Race_Update` 就在 TIM6 中断里，
+  顺序是 `测速 → 决策/纯追踪 → 轮速环`，外环不会被主循环的串口打印拖出抖动。
 
-**外环（`line_follow.c`，库 `pid_value`）**
-- 用库的全局 `yaw_angle_wheel`（方向环）和 `yaw_anglespeed_wheel`（航向环），不另造 PID 结构。
-- 巧用符号：把 `目标=0`、`测量=dev` 喂给库函数，`dev>0`（车偏左、要右打舵）自动得到 `ω<0`。
-- 增益随速度调度：`Kp = LINE_KP_BASE × (v/V_REF)`，限幅在 `[0.6, 1.6]` 倍；直接改库结构体的
-  `Kp/Ki/Kd` 三个字段（不调用 `pid_parameters_setting`，否则会把积分一起清掉）。
-- 积分限幅换算：库的 `Max_I` 限的是"误差累加和"，所以传 `Max_I = LINE_I_OUT_MAX / Ki`，
-  这样积分项输出正好被限制在 `LINE_I_OUT_MAX`(rad/s)。
-- ω 限幅：`ω_max = min(OMEGA_MAX_RAD_S, LAT_ACC_MAX_CM_S2 / v)`，高速时不许猛打舵。
+**M3 相比 M1 的四处关键改动**
+
+| 改动 | 原来 | 现在 | 为什么 |
+|------|------|------|--------|
+| 控制律 | `dev → PID → ω`（纯反馈） | `κ → ω_ff` + 角速度环 | 前馈让弯道不用等积分；反馈只修模型误差 |
+| 延迟 | 完全没处理 | 用 `age_ms + 本地间隔` 把预瞄点预测到当前时刻 | 110 cm/s × 40 ms = **4.4 cm**，比任何滤波误差都大 |
+| 限速 | 按 `|dev|` 分段降速 | 按 `κ` 连续限速 `√(a_lat/κ)` | 按偏差降速是**滞后**的；按曲率是前瞻的 |
+| 差速饱和 | 逐侧限幅（ω 被悄悄改小） | **先保 ω，再降 v** | 逐侧限幅会让转弯半径变大，环岛/绕障"转不过去" |
+
+**`PURSUIT_ENABLE = 0` 的退路**：`board_config.h` 里把这个开关改 0，
+外环立刻退回旧的"dev → 库 PID → ω"（`line_follow.c` 原样保留），代码不用回滚。
+比赛现场若发现图像组换了坐标系或标定不对，这是最快的止损手段。
 
 **内环（`wheel_speed.c`，库 `IncrementalPID`）**
 - 直接用库里为直道速度环准备的全局 `stra_speed_wheel_1`（左）/ `stra_speed_wheel_2`（右），
   用 `Ipid_parameters_setting()` 初始化，再把库写死的 `max_delta_pwm(6000)` 改成本车的 1200。
 - 库没管、本文件补上的两点：**输出顶到限幅就丢掉同向增量**（抗饱和）、**目标为 0 且已停住时清状态**（防抖）。
-- 目标由主循环"成对"写入，`__disable_irq()` 极短临界区，避免中断读到"一新一旧"的一对目标。
+- 目标由外环"成对"写入，`__disable_irq()` 极短临界区，避免中断读到"一新一旧"的一对目标。
 
 ### ⚠ 库 PID 的"逐拍"口径（调参必读）
 
@@ -206,7 +222,7 @@ comm/gl_feedback_protocol.h/.c   反向 TYPE=03 运动/圈数回传
 而是 `comm.c` 从二进制帧映射出来的：
 
 | 位 | 由什么映射 |
-|----|-----------|
+|----|-----------|  
 | `VALID` | `flags.bit0`（P 有效） |
 | `LINE` | P 有效 **且** 不在断路盲区 |
 | `CROSS` | `cross_state != CROSS_NONE` |
@@ -217,30 +233,65 @@ comm/gl_feedback_protocol.h/.c   反向 TYPE=03 运动/圈数回传
 
 ---
 
-## 6. 状态机与各元素的判据
+## 6. 决策层：Mode × Element × Motion 三层
 
-| 状态 | 进入条件 | 行为 | 退出条件 |
-|------|----------|------|----------|
-| `WAIT_START` | 上电 / `Race_Init()` | 目标 0，LED1 心跳、LED2=视觉在线 | 按发车键（且视觉已就绪，除非 `RACE_REQUIRE_VISION=0`） |
-| `LINE` | 发车 | 外环跟 `dev`，弯道自动降速 | 见下面三个元素 / 里程到 `LAP_LENGTH_CM` / 丢线超时 / STOP 标志 |
-| `CROSS` | CROSS 标志持续 40 ms 且距上个元素 > 40 cm | **不跟视觉**，用航向保直行，`V_CROSS_CM_S` | 跑够 `CROSS_MIN_CM` 且重新看到 LINE 并持续 40 ms；或跑满 `CROSS_MAX_CM` 强制退出 |
-| `RING` | RING_IN 标志持续 40 ms | 三段：进环 18 cm → 沿环 → 出环 22 cm | 沿行进方向累计转角 ≥ 320° 且看到 LINE → 出环段 → `LINE`；12 s 超时兜底 |
-| `GAP` | GAP 标志持续 30 ms（或里程兜底） | **航向保直行**，`V_GAP_CM_S` | 跑够 `GAP_TRAVEL_LEN_CM`=192 cm 且视觉恢复 LINE → `LINE`；超过 240 cm → 报警停车 |
-| `STOP` | 里程到一圈 / STOP 标志 / 急停 / 报警 | 目标 0，等实测轮速 < 1.5 cm/s 持续 500 ms | → `FINISH`（有报警时停在 STOP 等人工） |
-| `FINISH` | 停稳 | 目标 0，LED1 常亮，蜂鸣 300 ms | 再按发车键 → 复位回 `WAIT_START` |
+M2 把原来的一维 `switch(state)` 拆成三层，**每一层只回答一个问题**：
 
-**丢线三级处理**（`LINE` 状态内）：
-1. `age ≤ 180 ms`：沿用上一帧偏差继续跑，降速到 `V_RECOVER_CM_S`；
-2. `180 ms < age ≤ 1200 ms`：锁定丢失瞬间的航向，用 `LineFeed_YawHold()` 保直行低速找线；
+| 层 | 回答什么 | 代码 | 种类 |
+|----|----------|------|------|
+| **Mode** | 车现在处于哪个运行阶段？ | `race.c` 的 `RACE_MODE_*` | INIT / WAIT / RUN / STOP / FINISH |
+| **Element** | 车正在过什么几何元素？ | `race.c` 的 `k_ops_*` 表 | LINE / CROSS / RING / GAP |
+| **Motion** | 这一拍该怎么打舵？ | `motion.c` | PATH / YAW_HOLD / STOP |
+
+**为什么要拆**：原来的 `switch` 里"元素"和"运动方式"是混在一起的 ——
+`CROSS` 和 `GAP` 其实用的是**同一个**运动原语（保航向直行），却写成两个状态；
+"第二圈"只是速度策略不同，却要复制一遍状态；再加黄障/红障/数独/盲盒，
+`2 圈 × N 元素 × 3 相位` 会直接把 `switch` 撑爆。
+
+**Mode（运行阶段）**
+
+| Mode | 进入 | 行为 | 离开 |
+|------|------|------|------|
+| `WAIT` | 上电 / `Race_Init()` | 目标 0，LED1 心跳、LED2=视觉在线 | 按发车键（且视觉就绪，除非 `RACE_REQUIRE_VISION=0`） |
+| `RUN` | 发车 | 按当前 Element 分派 | 里程到一圈 / STOP 标志 / 急停 / 报警 |
+| `STOP` | 上述任一 | 目标 0，等实测轮速 < 1.5 cm/s 持续 500 ms | → `FINISH`（有报警时停在 STOP 等人工） |
+| `FINISH` | 停稳 | 目标 0，LED1 常亮，蜂鸣 300 ms | 再按发车键 → 复位 |
+
+**Element（表驱动，`race.c` 的 `ElemOps`）**
+
+每个元素 = `{ 进入谓词, 进入动作, 单拍逻辑, 超时, 最大里程, 失败兜底 }`：
+
+| Element | 进入条件 | 单拍逻辑（Motion） | 正常退出 | 兜底（**由表统一执行**） |
+|---------|----------|--------------------|----------|--------------------------|
+| `LINE` | 发车 / 元素结束 | `PATH`（纯追踪）+ 元素识别 + 圈数 | 识别到下面的元素 / 里程到一圈 / STOP 标志 / 丢线超时 | — |
+| `CROSS` | `CROSS` 标志持续 40 ms 且距上个元素 > 40 cm | `YAW_HOLD`（锁航向，"盲过"） | 跑够 `CROSS_MIN_CM` 且重新看到 LINE 持续 40 ms | 跑满 `CROSS_MAX_CM`(130 cm) → 回 LINE，不报警 |
+| `RING` | `RING_IN` 标志持续 40 ms | 进环 18 cm → 沿环（κ 增益 0.85）→ 出环 22 cm | 累计转角 ≥ 320° 且看到 LINE | `RING_MAX_TIME_MS`(12 s) → 蜂鸣 + 回 LINE |
+| `GAP` | `GAP` 标志持续 30 ms（或里程兜底） | `YAW_HOLD`，`V_GAP_CM_S` | 跑够 `GAP_TRAVEL_LEN_CM`(192 cm) 且视觉恢复 LINE | 跑满 `GAP_MAX_CM`(240 cm) → `ALARM_GAP_TIMEOUT` + 停车 |
+
+**优先级**：`GAP > CROSS > RING`（`k_priority[]`）。断路最优先，因为一旦进了断路，
+其它标志都不可信。
+
+**为什么把超时/最大里程放到表里统一执行**：M1 时这段逻辑散在四个状态函数里，
+新增元素极容易漏写兜底。现在元素函数**只写正常逻辑**，"转不够/跑过头"由表统一处理，
+回归测试里专门有一项（第 11 项）验证"环岛转不够 320° 也会在 12 s 时退出且不报警"。
+
+**对外仍然是旧的 `RaceState`**：`Race_GetState()` 是上面三层的**投影**
+（Mode RUN → 当前元素；其余 Mode → 对应的旧状态），所以 VOFA、无线 `S` 命令、
+以前的调试脚本都不用改。
+
+**丢线三级处理**（`LINE` 元素内）：
+
+1. `age ≤ 180 ms`：沿用最后一帧预瞄点继续跑，降速到 `V_RECOVER_CM_S`；
+2. `180 ms < age ≤ 1200 ms`：锁定丢失瞬间的航向，`YAW_HOLD` 低速找线；
 3. `age > 1200 ms`：`ALARM_VISION_LOST` + 停车。
 
-**为什么十字必须"盲过"**：十字处视觉会同时看到两条白线，偏差必然跳变，这时打舵就是"十字走错"，
-所以十字段一律锁航向直行，靠里程 + "重新看到正常赛道"两个条件退出。
+**为什么十字必须"盲过"**：十字处视觉会同时看到两条白线，预瞄点必然跳变，这时打舵就是
+"十字走错"，所以十字段一律 `YAW_HOLD`，靠里程 + "重新看到正常赛道"两个条件退出。
 
-**环岛方向**：`race.c` 用进环瞬间 `dev` 的符号决定方向（`dev>0` → 右转/顺时针）。
+**环岛方向**：用进环瞬间的 `dev` 符号决定（`dev>0` → 右转/顺时针）。
 累计转角用**逐拍累加**（`s_ring_progress`），不能用 `wrap_pi(当前-入环)` 直接相减——
 转过 180° 后差值会被卷回负值，永远到不了 320°（这个坑是回归测试抓出来的）。
-如果实测方向反了，把 `state_enter(RACE_STATE_RING)` 里 `s_ring_omega_sign` 的取值反过来即可。
+如果实测方向反了，改 `ring_enter()` 里 `s_ring_sign` 的取值即可。
 
 ---
 
@@ -250,26 +301,34 @@ comm/gl_feedback_protocol.h/.c   反向 TYPE=03 运动/圈数回传
 
 | 命令 | 作用 |
 |------|------|
-| `P,v,140` | 巡线基础速度改 140 cm/s（弯道速度按比例跟着变） |
-| `P,p,1.3` | 外环 Kp 倍数 |
-| `P,i,0.8` | 外环 Ki 倍数 |
-| `P,d,1.5` | 外环 Kd 倍数 |
+| `P,v,140` | 巡线基础速度改 140 cm/s（曲率限速仍会在弯里自动往下压） |
+| `P,p,1.3` | 外环 Kp 倍数（**仅 `PURSUIT_ENABLE=0` 时生效**） |
+| `P,i,0.8` | 外环 Ki 倍数（同上） |
+| `P,d,1.5` | 外环 Kd 倍数（同上） |
 | `S` | 回传一行状态：`ST,<状态>,L<圈>,D<里程>,T<圈时>,V<视觉帧数>,A<故障码>` |
 | `R` | 复位到等待发车（清报警） |
 
+> 纯追踪没有"Kp 倍数"这个概念了：它的增益是几何量（曲率）+ 曲率限速 + 角速度环，
+> 现场要调的是 `board_config.h` 里的 `PURSUIT_*` 和 `LAT_ACC_MAX_CM_S2`。
+
 ### 7.2 VOFA+ JustFloat（USART1）
 
-`Comm_SendJustFloat()` 每 50 ms 发一帧 **10 通道**，VOFA+ 选 **JustFloat** 协议，通道顺序：
+`Comm_SendJustFloat()` 每 50 ms 发一帧 **12 通道**，VOFA+ 选 **JustFloat** 协议，通道顺序：
 
 | ch | 含义 |
 |----|------|
 | 0 / 1 | 左轮 目标轮速 / 实测轮速（cm/s） |
 | 2 / 3 | 右轮 目标轮速 / 实测轮速（cm/s） |
-| 4 | 视觉偏差 dev（由 yP 换算） |
-| 5 | 外环输出 ω（rad/s） |
+| 4 | 视觉偏差 dev（由 yP 换算，仅调试参考） |
+| 5 | 实际下发 ω（rad/s，已含饱和回退） |
 | 6 | 航向 yaw（rad） |
-| 7 | 状态机状态（0~7 对应 `Race_StateName`） |
-| 8 / 9 | 预瞄点 xP / yP（mm）—— 联调新协议时主要看这两条 |
+| 7 | 投影状态（0~7 对应 `Race_StateName`） |
+| 8 / 9 | 预瞄点 xP / yP（mm） |
+| 10 | 规划曲率 κ（1/m） |
+| 11 | 曲率限速 `v_limit`（cm/s） |
+
+**调纯追踪看哪三条**：`ch10 κ` 与 `ch8 xP` 一起看能算出理论 ω；`ch5` 是实际下发的 ω；
+`ch11` 若长期贴着 `ch0/ch2` 说明限速在起作用（车在弯里被压速），属于正常。
 
 ### 7.3 灯与蜂鸣器
 
@@ -288,10 +347,27 @@ comm/gl_feedback_protocol.h/.c   反向 TYPE=03 运动/圈数回传
 全部在 `board_config.h`，按小节组织：
 
 - **几何**：`WHEEL_DIAMETER_CM`、`TRACK_WIDTH_CM`、`ENC_x_COUNTS_PER_REV`
-- **速度**：`V_LINE/V_CURVE/V_CROSS/V_RING/V_GAP_CM_S`
-- **外环**：`LINE_KP_BASE`、`LINE_KI_BASE`、`LINE_KD_BASE`、`LINE_V_REF_CM_S`
+- **速度**：`V_LINE/V_CURVE/V_CROSS/V_RING/V_GAP_CM_S`、`LAT_ACC_MAX_CM_S2`、`ACC_LIMIT_CM_S2`
+- **纯追踪（M3）**：`PURSUIT_ENABLE`（退路开关）、`PURSUIT_LOOKAHEAD_MIN_CM`、
+  `PURSUIT_KAPPA_MAX`、`PURSUIT_LATENCY_MAX_MS`、`PURSUIT_RATE_KP/KI/I_MAX`、`RING_PATH_GAIN`
+- **旧外环（仅 `PURSUIT_ENABLE=0`）**：`LINE_KP_BASE`、`LINE_KI_BASE`、`LINE_KD_BASE`、`LINE_V_REF_CM_S`
 - **内环**：`WHEEL_KP`、`WHEEL_KI`、`WHEEL_DELTA_MAX`
-- **元素**：`CROSS_MIN_CM/CROSS_MAX_CM`、`RING_*`、`GAP_*`
+- **元素**：`CROSS_MIN_CM/CROSS_MAX_CM`、`RING_*`、`GAP_*`、`ELEMENT_MIN_GAP_CM`
+- **调度**：`CONTROL_RACE_IN_ISR`（外环进不进中断）、`FEEDBACK_PERIOD_MS`、`DEBUG_STREAM_CHANNELS`
+
+### 7.5 纯追踪现场调参顺序（重要）
+
+1. **先确认几何**：架空，给固定 ω，看实测 yaw_rate 是否等于 ω（`Chassis_Apply` 的差速关系）。
+   差太多说明 `TRACK_WIDTH_CM` 标定错，纯追踪会一直在补一个恒定的偏差。
+2. **再确认 `age_ms`**：VOFA 里 ch8/ch9 应该有数据；若 `dev` 与 `yP` 符号不是相反，
+   说明坐标约定反了（先改 `VISION_DEV_INVERT` 或找图像组）。
+3. **`PURSUIT_RATE_LOOP_ENABLE` 先关掉**（=0），只用纯前馈跑一圈：
+   如果车在弯道里"欠转"（切内道），说明 `κ` 的增益不够 —— 那通常是图像给的 xP 偏大，
+   或者 `TRACK_WIDTH_CM` 偏大。
+4. **打开角速度环**，先把 `PURSUIT_RATE_KP` 从 0.2 起，`KI` 保持 0；
+   等车在弯里不再"画龙"再加 `KI`（0.3 起，注意积分限幅 `I_MAX`）。
+5. **最后调 `LAT_ACC_MAX_CM_S2`**：它就是"允许多大的侧向加速度"，
+   直接决定弯道能跑多快。先给 250 保守值，逐步加到开始打滑为止再退 20%。
 
 ---
 
@@ -303,10 +379,11 @@ comm/gl_feedback_protocol.h/.c   反向 TYPE=03 运动/圈数回传
    8.4 kHz 对直流电机完全够用，若以后想上更高频率，得先改库的 `NEUQ_PWM_init`。
 2. **三色路障（未做控制，但数据已到位）**：现版本对路障一律"直接通过"。
    - 绿障：规则一致；黄障：会被判 10 s 罚时（规则要求绕行）；红障：第一圈忽略，第二圈停 5 s 未做。
-   - M1 之后路障的颜色/状态/侧向/限速/停稳时长/距离**已经在 `VisionFrame` 里**，
-     `race.c` 只要加元素就能用，不必再改协议。
-   - 扩展点：`race.c` 增加 `RACE_STATE_BUMP`，配 M2 的三层状态机（Mode×Element×Motion）。
-3. **6×6 数独 / 软件盲盒（未做）**：`RACE_STATE_STOP` 之后留了 `#if RACE_RUN_SECOND_LAP` 的钩子。
+   - 路障的颜色/状态/侧向/限速/停稳时长/距离**已经在 `VisionFrame` 里**。
+   - M2/M3 之后加路障很轻：在 `race.c` 的 `ElemOps` 表里加两项
+     （`RACE_ELEMENT_BUMP_Y` / `RACE_ELEMENT_BUMP_R`），运动用 `PATH`（Frenet 偏移）
+     或新增一个 `MOTION_VISUAL_SERVO` 原语即可，不用碰 Mode 和调度。
+3. **6×6 数独 / 软件盲盒（未做）**：`RACE_MODE_STOP` 之后留了 `#if RACE_RUN_SECOND_LAP` 的钩子。
    注意赛题原文是"**跑完全程并停车后**"才拼接求解，跑动中只需采集，不要在车上做求解。
 4. **环岛进环方向判据**基于 `dev` 符号，第一次实测必须盯着看，反了改一个符号（第 6 节）。
 5. **电池分压比** `BATTERY_DIV_RATIO=11.0` 是估计值，按实物电阻改；不确定就把 `BATTERY_CHECK_ENABLE` 置 0。
@@ -314,6 +391,8 @@ comm/gl_feedback_protocol.h/.c   反向 TYPE=03 运动/圈数回传
 7. **对库做了一处最小修改**：`NEUQ_lib_APP/NEUQ_PID.c` 补了 `#include <math.h>`。
    原因：该文件用了 `fmaxf/fminf` 但没有包含 `math.h`，C99 模式下会报"隐式声明"。
    逻辑一行未改，只加了一条 include（已在该文件里注明）。
+8. **纯追踪依赖 `math.h` 的 `cosf/sinf/sqrtf/fabsf`**：AC5 + microlib 会正常链接数学库，
+   但如果发现代码体积突然大了几 KB，多半是浮点数学库被拉进来了，属正常。
 
 ---
 
@@ -327,8 +406,11 @@ comm/gl_feedback_protocol.h/.c   反向 TYPE=03 运动/圈数回传
 | 轮速反馈一直是 0 | 编码器 5V 供电、A/B 相是否接反、`ENC_x_SIGN`、示波器看 TIM3/TIM4 计数器是否变化 |
 | 轮速正负不对 | 推车向前，`Encoder_GetSpeedL/R` 应为正；否则改 `ENC_x_SIGN` |
 | 速度上不去/来回抖 | 先降 `WHEEL_KP` 再降 `WHEEL_KI`；看 VOFA 目标/实测曲线是不是发散 |
-| 巡线画龙 | 降 `LINE_KP_BASE`、加 `LINE_KD_BASE`（注意是库口径，×100）、把 `LINE_DEV_LPF_ALPHA` 调小 |
-| 弯道切出去 | 提高 `LINE_KP_BASE`、降 `V_LINE_CM_S`、检查 `LAT_ACC_MAX_CM_S2` 是否太小 |
+| 巡线画龙（纯追踪） | 先关 `PURSUIT_RATE_LOOP_ENABLE` 确认是前馈问题还是角速度环问题；降 `PURSUIT_RATE_KP`；把 `PURSUIT_LATENCY_MAX_MS` 里的 `age` 换算核一遍 |
+| 弯道切内道 | `TRACK_WIDTH_CM` 标定偏大，或图像 xP 偏大；也可降 `LAT_ACC_MAX_CM_S2` 让弯里更慢 |
+| 弯里"转不过去" | 看 `(vL+vR)/2` 是否被差速饱和压低了（`Chassis_Apply` 的保 ω 回退）；若 `need = \|ω\|·B/2 > SPEED_MAX`，说明要么降速、要么别要求那么大的 ω |
+| 只有怠速才走直线，一加速就偏 | 典型的**没做延迟补偿**或 `age_ms` 单位错（应是 ms 不是 s）；看 VOFA ch8/ch9 与 ch5 的相位关系 |
+| 旧外环仍然想用 | `PURSUIT_ENABLE=0` 重编译，外环回到 `dev → 库 PID`（`LINE_*` 参数生效） |
 | 十字后找不到线 | `CROSS_MAX_CM` 太小，或视觉 `LINE` 标志恢复太慢 |
 | 断路跑偏 | 陀螺没校准（`IMU_IsReady()` 是否为 1）、`IMU_RATE_SIGN`、`YAW_KP` |
 | 视觉帧收不到 | 共地、TX/RX 交叉、波特率、PA9/PA10 是否被无线模块占用、`Comm_VisionIsFresh()` |
@@ -341,9 +423,25 @@ EIDE（VS Code）打开工程，目标 `NEUQ_STM32F407VET6_Opensource_Library`�
 代码为 C99 子集、不含 VLA、不用 `%f`（microlib），源码为 **UTF-8** 编码；
 若 Keil 里中文注释显示乱码，把 `Edit → Configuration → Encoding` 设为 `UTF-8` 即可，不影响编译。
 
-> `CODE/` 和 `comm/` 都已经在 `.eide/eide.yml` 的 `srcDirs` 里（`comm/` 是
-> `../../comm`，从 `MDK-ARM/` 出发），**新增 .c 不需要改工程文件**。
-> `comm/` 同时加进 `incList`，所以 `#include "gl_protocol.h"` 直接可用。
+> `CODE/` 在 `.eide/eide.yml` 的 `srcDirs` 里，**在 `CODE/` 下新增 .c 不需要改工程文件**。
+>
+> ⚠ **`comm/` 不能加进 `srcDirs`**：EIDE 只收集工程目录（`MDK-ARM/`）内的源文件，
+> 写 `../../comm` 会让 EIDE 把这一行悄悄丢掉，结果是链接期报
+> `L6218E: Undefined symbol gl_wire_* / gl_vision_receiver_* / gl_feedback_encode`。
+> 正确做法是 `CODE/` 里的三个一行移植入口（**不要改它们的内容**）：
+>
+> ```text
+> CODE/gl_protocol_port.c           #include "../../comm/gl_protocol.c"
+> CODE/gl_vision_receiver_port.c    #include "../../comm/gl_vision_receiver.c"
+> CODE/gl_feedback_port.c           #include "../../comm/gl_feedback_protocol.c"
+> ```
+>
+> 这样协议源码仍然只有 `comm/` 一份（图像组改了什么这边自动跟上），
+> 又保证任何构建系统都能编到它；三个入口是独立编译单元，
+> `gl_protocol.c` 与 `gl_feedback_protocol.c` 里同名的 static 辅助函数不会冲突。
+> 头文件路径不受此限制：`incList` 里的 `../../comm` 是生效的，所以
+> `#include "gl_protocol.h"` 直接可用。
+>
 > 仓库自带的 `MDK-ARM/*.uvprojx` 是 CubeMX 生成的旧工程，里面没有 NEUQ 库和 User 文件，不要用它编译。
 
 ---
@@ -366,21 +464,26 @@ set LIB=Library\NEUQ_lib
 set INC=-I tests\host -I CODE -I ..\comm -I %LIB%\NEUQ_lib_Driver -I %LIB%\NEUQ_lib_APP -I %LIB%\NEUQ_lib_Device -I %LIB%\NEUQ_lib_Debug
 set COMM=..\comm\gl_protocol.c ..\comm\gl_vision_receiver.c ..\comm\gl_feedback_protocol.c
 
-gcc -std=c99 %INC% %COMM% tests\host\all_comm.c -o comm_test.exe
+gcc -std=c99 %INC% tests\host\all_motion.c -o motion_test.exe   :: 纯追踪 + 差速饱和
+gcc -std=c99 %INC% tests\host\all.c        -o race_test.exe     :: 状态机 + 外环
+gcc -std=c99 %INC% %COMM% tests\host\all_comm.c -o comm_test.exe :: 协议
 :: tcc 不支持多文件 -run，用 gcc 或 zig cc（zig cc -std=c99 …）
 ```
 
-- `all.c`：34 项，状态机 + 外环（十字/环岛/断路/停车/丢线/方向符号）
-- `all_comm.c`：65 项，29 字节视觉帧（CRC/滑窗/seq/age）、状态位映射、
-  路障停车策略、TYPE=03 反馈、无线协议、JustFloat
+| 测试 | 项数 | 覆盖 |
+|------|------|------|
+| `all_motion.c` | 32 | 纯追踪：κ 公式、延迟补偿、曲率限速、κ 限幅/增益、角速度环；差速饱和"先保 ω 再降 v" |
+| `all.c` | 47 | 三层状态机：十字/环岛/断路/停车/丢线/方向符号 + **元素表超时兜底** + **Mode/Element/Motion 投影一致性** |
+| `all_comm.c` | 65 | 29 字节视觉帧（CRC/滑窗/seq/age）、状态位映射、路障停车策略、TYPE=03 反馈、无线协议、JustFloat |
 
 `tests/` 不在 EIDE 的 `srcDirs` 里，不会被编进固件。细节见 `tests/README.md`。
 
 本版交付前已经跑过：
 
-- `CODE/` 下 11 个 .c **全部对着真实库头文件编译通过**（`-Wall -Wextra` 无告警）——
-  也就是说 `NEUQ_PWM/Encoder/GPIO/ADC/PID/UART/PIT/MPU6050` 的每个调用签名都被编译器检查过；
-- 上面两套回归共 **99 项断言全部通过**。
+- `CODE/` 下 16 个 .c **全部对着真实库头文件编译通过**（`-Wall -Wextra` 无告警）——
+  也就是说 `NEUQ_PWM/Encoder/GPIO/ADC/PID/UART/PIT/MPU6050` 的每个调用签名都被过了一遍，
+  另外还按 **Cortex-M4 + 真实 HAL/CMSIS 头文件**做了一次交叉编译（16/16 通过）；
+- 上面三套回归共 **144 项断言全部通过**。
   其中"环岛累计转角"一项曾经用 `wrap_pi(当前-入环)` 直接相减，转过 180° 后差值被卷回负值，
   导致永远到不了 320°、只能靠超时退出，是这套测试抓出来并修掉的。
 
@@ -388,28 +491,53 @@ gcc -std=c99 %INC% %COMM% tests\host\all_comm.c -o comm_test.exe
 
 ## 12. 变更记录
 
-### M1（协议对齐）—— 本次
+### M3（纯追踪 + 曲率前馈）—— 本次
+
+1. **新增 `pursuit.c/h`**：延迟补偿 → `κ = 2yP/(xP²+yP²)` → 曲率限速 → 前馈 `ω_ff=(v/100)·κ`
+   → 角速度环（陀螺阻尼）。**延迟补偿用的是"帧自带 age_ms + 本地等待时间"**，
+   这是整条链路里最大的误差源（110cm/s × 40ms ≈ 4.4cm）。
+2. **新增 `motion.c/h`**：运动原语层（`PATH / YAW_HOLD / STOP`），成为唯一的 `(v, ω)` 出口。
+   元素只选原语，不直接算 PWM。
+3. **差速饱和回退**：`Chassis_Apply` 改成"**先保 ω，再降 v**"。
+   旧版逐侧限幅会在高速打舵时把 ω 悄悄改小，转弯半径变大（环岛/绕障"转不过去"）。
+4. **外环进中断**：`CONTROL_RACE_IN_ISR=1` 时 `Race_Update` 在 TIM6 里跑，
+   顺序 `测速 → 决策/纯追踪 → 轮速环`，外环严格 100 Hz。
+5. **VOFA 扩到 12 通道**：新增 κ 与曲率限速；ch5 改为"实际下发 ω"（含饱和回退后的值）。
+6. **保险开关 `PURSUIT_ENABLE`**：改成 0 立刻退回旧的 `dev → 库 PID` 外环，代码不用回滚。
+
+### M2（三层状态机 + 元素表）—— 本次
+
+1. **拆成 Mode × Element × Motion**：Mode 管仲裁与安全，Element 管几何，Motion 管打舵。
+   "十字"和"断路"不再各占一个状态 —— 它们共用 `YAW_HOLD` 原语。
+2. **元素表驱动**（`k_elem_ops[]`）：每项 = `{进入谓词, 进入动作, 单拍逻辑, 超时, 最大里程, 失败兜底}`。
+   **超时/超里程由表统一执行**，元素函数只写正常逻辑 —— 新增元素不会再漏写兜底。
+3. **`Race_GetState()` 变成三层投影**，旧的 `RaceState`/`RaceStateName` 完全兼容，
+   调试脚本、VOFA、无线 `S` 命令都不用改；新增 `Race_GetMode/GetElement/GetMotionName`。
+4. **34 项原有状态机测试一行未改、全部通过**（重构前后行为对齐）。
+
+### M1（协议对齐）
 
 1. **视觉口换成 `comm/` 的 29 字节二进制协议**（旧的 ASCII `V,dev,flags,seq` 已删除）。
-   `comm/` 三个协议文件以独立编译单元接入，`srcDirs`/`incList` 各加一条 `../../comm`。
 2. **新增反向 TYPE=03 反馈**（`Comm_SendFeedback`，50 Hz，主循环发送）：
    圈数/里程/航向/车速回传给香橙派。**这是图像侧红障第二圈逻辑的前提**，不是可选项。
-3. **`VisionFrame` 扩成协议全量字段**，并保留 `dev`/`flags` 两个兼容量，
-   使 `race.c` / `line_follow.c` 零改动即可跑在新协议上（"换协议"和"换控制器"分开验证）。
+3. **`VisionFrame` 扩成协议全量字段**，并保留 `dev`/`flags` 两个兼容量。
 4. **停车策略明确化**：`STOP` 一律执行；`BLOCKED` 只在路障 `ACTIVE=1` 时执行。
-5. **丢线判据加强**：新鲜度不再只看"最近有没有收到"，而是
-   `本地接收间隔 + 帧自身 age_ms < 120 ms`，能挡住相机/链路缓存的旧图。
-6. **VOFA 从 8 通道扩到 10 通道**，新增 xP/yP（mm），联调新协议时直接看这两条。
-7. **修了一个编译错误**：`line_follow.c:125` 的宏名被空格拆成
+5. **丢线判据加强**：新鲜度 = `本地接收间隔 + 帧自身 age_ms < 120 ms`，能挡住相机/链路缓存的旧图。
+6. **修了一个编译错误**：`line_follow.c:125` 的宏名被空格拆成
    `Unclipped_Positional_ PID(...)`，整个工程编译不过。已改为 `Unclipped_Positional_PID`。
+7. **修了链接错误**：EIDE 只收集工程目录内源文件，`srcDirs: ../../comm` 会被丢掉，
+   导致 `L6218E: Undefined symbol gl_vision_receiver_* / gl_feedback_encode`。
+   改用 `CODE/gl_*_port.c` 三个一行 `#include` 入口（见第 10 节）。
+   `srcDirs` 里**不要**再写 `../../comm`（会被静默移除），`incList` 里保留它（头文件用）。
 
-### 联调前必做（M1 验收清单）
+### 上车前验收清单（M1+M2+M3 合并）
 
-1. 图像组确认发送的是 **29 字节 TYPE=01**（不是旧 ASCII、不是 19/20/21/28 字节），
-   且 `xP_mm` 用的是**后轴坐标系**（`--reference-forward-mm` / `--reference-left-mm` 标定过）。
-2. 架空跑一遍：VOFA 的 ch8/ch9 应该看到 xP 随速度变化、yP 随打舵变化；
-   ch4 的 dev 与 ch9 的 yP **符号相反**（`dev = -yP×0.444`）。
-3. 用串口助手确认主板每 20 ms 发一帧 `AA 55 03 12 ...`（24 字节），
-   香橙派侧 `receive_feedback()` 能解出 `lap=0/1`。
-4. 把车轮悬空转一圈看 `frames` 是否稳定增长、`drops` 是否长期为 0；
-   `drops` 一直涨 = 波特率/接线/优先级问题，先解决再上车。
+1. 图像组确认发送的是 **29 字节 TYPE=01**，且 `xP_mm` 用的是**后轴坐标系**
+   （`--reference-forward-mm` / `--reference-left-mm` 标定过）。
+2. 架空：VOFA ch8/ch9 有 xP/yP；ch4 的 dev 与 ch9 的 yP **符号相反**（`dev = -yP×0.444`）。
+3. 架空：给已知 ω，实测 yaw_rate 对得上（验证 `TRACK_WIDTH_CM` 与差速关系）。
+4. 架空：`PURSUIT_RATE_LOOP_ENABLE=0` 先只跑前馈，确认弯道方向对；再打开角速度环。
+5. 串口助手确认主板每 20 ms 发一帧 `AA 55 03 12 ...`（24 字节），香橙派能解出 `lap`。
+6. 车轮悬空转：`frames` 稳定增长、`drops` 长期为 0；`drops` 一直涨先解决波特率/接线。
+7. 低速实跑：能过一圈且 `Race_GetMotionName()` 在 `PATH`/`YAW` 之间按预期切换；
+   有 `ALARM_*` 先查第 9 节，再看是否需要把 `PURSUIT_ENABLE` 关掉兜底。

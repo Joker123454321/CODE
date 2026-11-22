@@ -1,21 +1,34 @@
 /**
   ******************************************************************************
   * @file    race.h
-  * @brief   赛道状态机：发车 → 巡线 → 十字 → 环岛 → 160 cm 断路 → 停车
+  * @brief   赛道决策层：Mode × Element × Motion 三层结构
   *
-  *          状态迁移（视觉标志 + 里程 + 航向三者共同判定）：
+  *          ┌─ Mode（本文件的 RACE_MODE_*）──────────────────────────────┐
+  *          │  INIT / WAIT / RUN / STOP / FINISH                        │
+  *          │  只负责：发车、仲裁（急停/报警/视觉来源）、停车、完成      │
+  *          └───────────────────────────────────────────────────────────┘
+  *                              │ RUN 时按几何进入某个元素
+  *          ┌─ Element（表驱动，race.c 的 k_elem_ops[]）───────────────┐
+  *          │  LINE / CROSS / RING / GAP                                │
+  *          │  每个元素 = { 进入谓词, 进入动作, 单拍逻辑, 超时, 最大里程, │
+  *          │               失败兜底 }                                   │
+  *          │  ⚠ 超时/最大里程由本层**统一**执行，元素只写正常逻辑，      │
+  *          │    以后加元素不会再出现"某个状态卡死冲出去"。              │
+  *          └───────────────────────────────────────────────────────────┘
+  *                              │ 元素只选原语，不直接算 PWM
+  *          ┌─ Motion（motion.c）───────────────────────────────────────┐
+  *          │  PATH（纯追踪）/ YAW_HOLD / STOP                          │
+  *          └───────────────────────────────────────────────────────────┘
   *
-  *            WAIT_START ──按发车键──► LINE
-  *            LINE ──十字标志稳定40ms──► CROSS ──跑够45cm且重新看到线──► LINE
-  *            LINE ──环岛标志稳定40ms──► RING(进环/沿环/出环) ──转角≥320°──► LINE
-  *            LINE ──断路标志/里程──► GAP ──跑够192cm且视觉恢复──► LINE
-  *            LINE ──总里程≥55.06m──► STOP ──停稳──► FINISH
-  *            任意状态 ──AUX1 键/报警──► STOP
+  *          对外保留旧的 RaceState（INIT/WAIT/LINE/CROSS/RING/GAP/STOP/FINISH）
+  *          与 Race_GetState()，它是三层结构的**投影**，所以旧的调试脚本、
+  *          VOFA 通道、无线 S 命令都不用改。
   *
-  * @note    本版按用户要求"暂不做路障/数独/软件盲盒"：
-  *          - 三色路障：`race.h` 未实现绕行与第二圈红障停车，位置预留 TODO，
-  *            现版本按"直接通过"处理（绿障规则一致；黄障会被判罚 10 s，属已知取舍）；
-  *          - 6×6 数独、软件盲盒、真正停车点均未实现，只保留 STOP_MARK 视觉标志接口。
+  *          投影规则：
+  *            Mode WAIT   → RACE_STATE_WAIT_START
+  *            Mode RUN    → 当前元素（LINE/CROSS/RING/GAP）
+  *            Mode STOP   → RACE_STATE_STOP
+  *            Mode FINISH → RACE_STATE_FINISH
   ******************************************************************************
   */
 #ifndef _RACE_H_
@@ -23,6 +36,7 @@
 
 #include <stdint.h>
 
+/* ---------------- 兼容层：旧的对外状态（投影结果） ---------------- */
 typedef enum
 {
     RACE_STATE_INIT = 0,
@@ -35,21 +49,52 @@ typedef enum
     RACE_STATE_FINISH
 } RaceState;
 
-/** 初始化（清状态，进 WAIT_START） */
+/* ---------------- 第一层：Mode ---------------- */
+typedef enum
+{
+    RACE_MODE_INIT = 0,
+    RACE_MODE_WAIT,
+    RACE_MODE_RUN,
+    RACE_MODE_STOP,
+    RACE_MODE_FINISH
+} RaceMode;
+
+/* ---------------- 第二层：Element ---------------- */
+typedef enum
+{
+    RACE_ELEMENT_LINE = 0,
+    RACE_ELEMENT_CROSS,
+    RACE_ELEMENT_RING,
+    RACE_ELEMENT_GAP,
+    RACE_ELEMENT_COUNT
+} RaceElement;
+
+/** 初始化（清状态，进 WAIT） */
 void Race_Init(void);
 
-/** 100 Hz 主循环调用：状态推进 + 下发左右轮目标 */
+/** 100 Hz 调用：状态推进 + 下发轮速目标。
+  * CONTROL_RACE_IN_ISR=1 时由 TIM6 中断调用，=0 时由主循环调用。 */
 void Race_Update(float dt);
 
 /** 外部强制停车（报警 / 无线命令） */
 void Race_RequestStop(void);
 
-/** 在线改巡线基础速度（cm/s，弯道速度按比例跟着变） */
+/** 在线改巡线基础速度（cm/s，弯道限速按曲率自动跟） */
 void Race_SetBaseSpeed(float cm_s);
 
+/* ---------------- 投影 / 兼容接口 ---------------- */
 RaceState    Race_GetState(void);
 const char  *Race_StateName(RaceState state);
 uint8_t      Race_IsRunning(void);
+
+/* ---------------- 三层各自的调试接口 ---------------- */
+RaceMode     Race_GetMode(void);
+const char  *Race_ModeName(RaceMode mode);
+RaceElement  Race_GetElement(void);
+const char  *Race_ElementName(RaceElement elem);
+const char  *Race_GetMotionName(void);
+
+/* ---------------- 里程 / 圈 / 速度 ---------------- */
 float        Race_GetDistanceCm(void);
 float        Race_GetElementDistanceCm(void);
 uint32_t     Race_GetLapTimeMs(void);

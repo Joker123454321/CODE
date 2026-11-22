@@ -25,6 +25,7 @@
 #include "imu.h"
 #include "line_follow.h"
 #include "motor.h"
+#include "pursuit.h"
 #include "race.h"
 #include "wheel_speed.h"
 
@@ -181,12 +182,13 @@ static void control_send_feedback(void)
 }
 
 /* ==========================================================================
- * VOFA+ 波形：10 通道 JustFloat
- *   ch0/1 目标轮速 / 实测轮速（左）
- *   ch2/3 目标轮速 / 实测轮速（右）
- *   ch4   视觉偏差 dev    ch5 外环 ω
- *   ch6   航向(rad)       ch7 状态机状态
- *   ch8   预瞄点 xP(mm)   ch9 预瞄点 yP(mm)
+ * VOFA+ 波形：12 通道 JustFloat
+ *   ch0/1  目标轮速 / 实测轮速（左）
+ *   ch2/3  目标轮速 / 实测轮速（右）
+ *   ch4    视觉偏差 dev      ch5 实际下发 ω
+ *   ch6    航向(rad)         ch7 状态机状态
+ *   ch8/9  预瞄点 xP / yP(mm)
+ *   ch10   规划曲率 κ(1/m)   ch11 曲率限速(cm/s)
  * ======================================================================== */
 static void control_debug_stream(void)
 {
@@ -208,11 +210,13 @@ static void control_debug_stream(void)
     ch[2] = tr;
     ch[3] = Encoder_GetSpeedR();
     ch[4] = Comm_GetVision()->dev;
-    ch[5] = LineFeed_GetOmega();
+    ch[5] = Race_GetCmdOmega();
     ch[6] = IMU_GetYawRad();
     ch[7] = (float)Race_GetState();
     ch[8] = (float)Comm_GetVision()->xP_mm;
     ch[9] = (float)Comm_GetVision()->yP_mm;
+    ch[10] = Pursuit_GetLast()->kappa;
+    ch[11] = Pursuit_GetLast()->v_limit_cm_s;
 
     Comm_SendJustFloat(ch, DEBUG_STREAM_CHANNELS);
 }
@@ -249,7 +253,16 @@ void Control_Init(void)
 void Control_TickIsr(void)
 {
     Encoder_Update(CONTROL_DT_S);   /* 先测速 */
-    WheelSpeed_Update();            /* 再跑内环，用本拍最新反馈 */
+
+#if (CONTROL_RACE_IN_ISR == 1)
+    /* 外环也进中断：Race_Update 严格 100 Hz，不受主循环里串口打印/JSON
+     * 之类的阻塞影响。整条链路在同一个节拍里完成：
+     *   测速 → 决策/外环(纯追踪) → 内环(轮速) → 下一拍 PWM 生效 */
+    Race_Update(CONTROL_DT_S);
+    WheelSpeed_Update();            /* 内环用本拍刚下发的新目标 */
+#else
+    WheelSpeed_Update();            /* 旧行为：外环留在主循环 */
+#endif
 
     s_tick_count++;
     s_tick_flag = 1;
@@ -279,7 +292,9 @@ void Control_Loop(void)
     control_send_feedback();   /* 50 Hz 回传圈数/里程/航向给图像侧 */
 
     if (Control_TakeTick()) {
-        Race_Update(CONTROL_DT_S);   /* 状态机推进 + 下发轮速目标 */
+#if (CONTROL_RACE_IN_ISR == 0)
+        Race_Update(CONTROL_DT_S);   /* 旧行为：状态机在主循环推进 */
+#endif
         control_health_check();
         control_debug_stream();
     }

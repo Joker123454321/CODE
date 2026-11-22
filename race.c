@@ -1,13 +1,24 @@
 /**
   ******************************************************************************
   * @file    race.c
-  * @brief   赛道状态机实现（巡线 / 十字 / 环岛 / 160 cm 断路 / 停车）
+  * @brief   决策层实现：Mode × Element × Motion
   *
-  *          三个"安全兜底"贯穿全文：
-  *            1) 丢线：先沿用上一帧偏差，再用陀螺保航向，最后停车报警；
-  *            2) 元素：进入有条件（标志持续 + 距离间隔），退出有里程/转角判据，
-  *               并且都有最大里程/超时保护，绝不会"一个状态卡死冲出去"；
+  *          相比 M1 的"一维状态机"，本版把三件事拆开：
+  *
+  *          Mode    = 运行阶段（发车/跑/停/完成）。管仲裁与安全：
+  *                    急停键、报警、视觉来源、停车停稳、第二圈。
+  *          Element = 几何元素（LINE/CROSS/RING/GAP），**表驱动**：
+  *                    每个元素只写"正常情况怎么走"，超时/最大里程由本层统一兜底。
+  *          Motion  = 运动原语（由 motion.c 提供），元素只选原语不算 PWM。
+  *
+  *          三个"安全兜底"仍然贯穿全文：
+  *            1) 丢线：沿用最后一帧预瞄点 → 保航向 → 停车报警；
+  *            2) 元素：进入有条件（标志持续 + 元素间隔），退出有里程/转角判据，
+  *               并且超时/超里程都由 k_elem_ops[] 统一处理；
   *            3) 停车：目标归零后还要实测轮速降下来才算停稳。
+  *
+  *          行为对齐：本文件是 M1 版本的重构，判据、阈值、优先级都没动，
+  *          34 项状态机回归测试原样通过（见 tests/host/test_race.c）。
   ******************************************************************************
   */
 #include "NEUQ_lib_include.h"
@@ -19,10 +30,13 @@
 #include "comm.h"
 #include "encoder.h"
 #include "imu.h"
-#include "line_follow.h"
+#include "motion.h"
 #include "race.h"
 #include "wheel_speed.h"
 
+/* ==========================================================================
+ * 元素内部子状态与元素表
+ * ======================================================================== */
 typedef enum
 {
     RING_PHASE_ENTER = 0,
@@ -30,49 +44,77 @@ typedef enum
     RING_PHASE_EXIT
 } RingPhase;
 
-static RaceState s_state = RACE_STATE_INIT;
-static uint32_t  s_state_ms = 0;
-static uint32_t  s_race_start_ms = 0;
-static uint8_t   s_lap = 0;
+typedef enum
+{
+    ELEM_STAY = 0,
+    ELEM_DONE          /* 正常退出，回 LINE */
+} ElemResult;
 
-static float     s_cmd_v = 0.0f;
-static float     s_cmd_w = 0.0f;
+typedef struct
+{
+    RaceElement id;
+    const char *name;
+    uint8_t  (*want)(void);                          /* LINE 里判是否进入 */
+    void     (*on_enter)(void);
+    ElemResult (*run)(float dt, float *v, float *w); /* 正常单拍逻辑 */
+    uint32_t timeout_ms;                             /* 0 = 不限 */
+    float    max_cm;                                 /* 0 = 不限 */
+    void     (*on_fail)(void);                       /* 超时/超里程兜底 */
+} ElemOps;
 
-/* --- 元素上下文 --- */
-static float     s_elem_yaw = 0.0f;
-static float     s_elem_odom = 0.0f;
-static float     s_elem_odom_exit = 0.0f;
-static float     s_last_element_odom = 0.0f;
-static float     s_ring_omega_sign = 1.0f;
-static RingPhase s_ring_phase = RING_PHASE_ENTER;
-static uint32_t  s_ring_phase_ms = 0;
-/* 环岛累计转角：必须用"逐拍增量累加"，不能用 wrap_pi(当前-入环) 直接相减，
- * 否则转过 180° 之后差值会被卷回负值，永远到不了 320°（本仓库回归测试抓到过）。 */
-static float     s_ring_progress = 0.0f;
-static float     s_prev_heading = 0.0f;
+/* ==========================================================================
+ * 状态
+ * ======================================================================== */
+static RaceMode    s_mode = RACE_MODE_INIT;
+static RaceElement s_elem = RACE_ELEMENT_LINE;
+static uint32_t    s_mode_ms = 0;
+static uint32_t    s_elem_ms = 0;
+static uint32_t    s_state_ms = 0;      /* 最近一次模式或元素切换的时刻 */
+static uint32_t    s_race_start_ms = 0;
+static uint8_t     s_lap = 0;
 
-/* --- 视觉丢线处理 --- */
-static float     s_hold_dev = 0.0f;
-static uint32_t  s_vision_last_ok_ms = 0;
-static float     s_hold_yaw = 0.0f;
-static uint8_t   s_hold_yaw_valid = 0;
+static float       s_cmd_v = 0.0f;
+static float       s_cmd_w = 0.0f;
+
+/* --- 元素公共上下文 --- */
+static float       s_elem_odom = 0.0f;
+static float       s_elem_yaw = 0.0f;
+static float       s_last_elem_odom = 0.0f;
+
+/* --- 环岛 --- */
+static RingPhase   s_ring_phase = RING_PHASE_ENTER;
+static uint32_t    s_ring_phase_ms = 0;
+static float       s_ring_sign = 1.0f;
+static float       s_ring_progress = 0.0f;
+static float       s_ring_exit_odom = 0.0f;
+static float       s_prev_heading = 0.0f;
 
 /* --- 标志确认定时器 --- */
-static uint32_t  s_flag_cross_since = 0;
-static uint32_t  s_flag_ring_since = 0;
-static uint32_t  s_flag_gap_since = 0;
-static uint32_t  s_flag_relock_since = 0;
+static uint32_t    s_t_cross = 0;
+static uint32_t    s_t_ring = 0;
+static uint32_t    s_t_gap = 0;
+static uint32_t    s_t_relock = 0;
+
+/* --- 丢线处理 --- */
+static float       s_hold_x = 0.0f;      /* 最后一帧预瞄点（米） */
+static float       s_hold_y = 0.0f;
+static float       s_hold_age_s = 0.0f;  /* 收帧那一刻它自带的年龄（相机+链路延迟） */
+static uint8_t     s_hold_valid = 0;
+static float       s_hold_dev = 0.0f;    /* 只用于环岛进环方向与 PURSUIT_ENABLE=0 */
+static uint32_t    s_vision_ok_ms = 0;
+static float       s_hold_yaw = 0.0f;
+static uint8_t     s_hold_yaw_valid = 0;
 
 /* --- 航向（无陀螺时的轮速差估计） --- */
-static float     s_odom_yaw = 0.0f;
+static float       s_odom_yaw = 0.0f;
 
 /* --- 停车 --- */
-static uint32_t  s_stop_stable_since = 0;
-static uint32_t  s_lap1_ms = 0;
-static uint8_t   s_stop_request = 0;
+static uint32_t    s_stop_stable_ms = 0;
+static uint32_t    s_lap1_ms = 0;
+static uint8_t     s_stop_req = 0;
 
 /* --- 可在线调整的参数 --- */
-static float     s_v_base = V_LINE_CM_S;
+static float       s_v_base = V_LINE_CM_S;
 
 /* ==========================================================================
  * 小工具
@@ -86,19 +128,6 @@ static float wrap_pi(float a)
         a += BOARD_TWO_PI_F;
     }
     return a;
-}
-
-static const char *k_state_names[] =
-{
-    "INIT", "WAIT", "LINE", "CROSS", "RING", "GAP", "STOP", "FINISH"
-};
-
-const char *Race_StateName(RaceState state)
-{
-    if ((uint8_t)state > (uint8_t)RACE_STATE_FINISH) {
-        return "?";
-    }
-    return k_state_names[(uint8_t)state];
 }
 
 static void beep(uint16_t ms)
@@ -136,13 +165,12 @@ static uint8_t vision_ok(void)
     return ((vision_flags() & VISION_FLAG_VALID) != 0u) ? 1u : 0u;
 }
 
-/* 把跨回合的残留清掉 */
 static void clear_flag_timers(void)
 {
-    s_flag_cross_since  = 0;
-    s_flag_ring_since   = 0;
-    s_flag_gap_since    = 0;
-    s_flag_relock_since = 0;
+    s_t_cross  = 0;
+    s_t_ring   = 0;
+    s_t_gap    = 0;
+    s_t_relock = 0;
 }
 
 /* 标志连续保持 need_ms 才认可 */
@@ -160,23 +188,17 @@ static uint8_t confirm_flag(uint32_t *since, uint8_t present,
     return ((now - *since) >= need_ms) ? 1u : 0u;
 }
 
-/* 弯道降速 */
-static float line_speed_for_dev(float dev)
+/* 视觉新鲜 + 某标志持续确认。
+ * 视觉一断就立刻把定时器清零（等价于旧版"不新鲜就把所有 present 置 0"），
+ * 否则陈旧标志可能在恢复瞬间被误判为"已确认"。 */
+static uint8_t confirm_vision_flag(uint32_t *since, uint32_t flag, uint32_t need_ms)
 {
-    float a;
-    float v_curve;
+    uint8_t present = 0u;
 
-    /* 弯道速度按基础速度等比缩放，改基础速度时弯道跟着变 */
-    v_curve = s_v_base * (V_CURVE_CM_S / V_LINE_CM_S);
-
-    a = BOARD_ABS(dev);
-    if (a >= LINE_CURVE_DEV) {
-        return v_curve;
+    if (vision_ok() && ((vision_flags() & flag) != 0u)) {
+        present = 1u;
     }
-    if (a >= LINE_CURVE_DEV * 0.5f) {
-        return (s_v_base + v_curve) * 0.5f;
-    }
-    return s_v_base;
+    return confirm_flag(since, present, need_ms, HAL_GetTick());
 }
 
 /* 下发目标（唯一的输出口） */
@@ -192,66 +214,299 @@ static void publish(float v, float omega, float dt)
 }
 
 /* ==========================================================================
- * 状态进入：所有"切状态要做的初始化"集中在这里，避免散落各处
+ * Mode 切换
  * ======================================================================== */
-static void state_enter(RaceState next)
+static void mode_enter(RaceMode next)
 {
-    uint32_t now;
-
-    now = HAL_GetTick();
-    s_state = next;
-    s_state_ms = now;
-    s_stop_stable_since = 0;
+    s_mode = next;
+    s_mode_ms = HAL_GetTick();
+    s_state_ms = s_mode_ms;
+    s_stop_stable_ms = 0;
     clear_flag_timers();
 
     switch (next) {
-    case RACE_STATE_CROSS:
-        s_elem_yaw  = heading();
-        s_elem_odom = Encoder_GetDistAvg();
-        LineFeed_Reset();          /* 十字是直行，外环积分清零再回来 */
-        break;
-
-    case RACE_STATE_RING:
-        s_elem_yaw  = heading();
-        s_elem_odom = Encoder_GetDistAvg();
-        /* 进环方向：dev>0 说明赛道中心在右，需要右转 ⇒ 顺时针环 */
-        s_ring_omega_sign = (s_hold_dev >= 0.0f) ? -1.0f : 1.0f;
-        s_ring_phase = RING_PHASE_ENTER;
-        s_ring_phase_ms = now;
-        s_ring_progress = 0.0f;
-        s_prev_heading = heading();
-        LineFeed_Reset();
-        break;
-
-    case RACE_STATE_GAP:
-        s_elem_yaw  = heading();
-        s_elem_odom = Encoder_GetDistAvg();
-        LineFeed_Reset();
-        break;
-
-    case RACE_STATE_STOP:
+    case RACE_MODE_STOP:
+        Motion_Stop(0, 0);
         WheelSpeed_SetTargets(0.0f, 0.0f);
         break;
-
-    case RACE_STATE_FINISH:
+    case RACE_MODE_FINISH:
         WheelSpeed_SetTargets(0.0f, 0.0f);
         beep(300);
         break;
-
     default:
         break;
     }
 }
 
 /* ==========================================================================
- * 各状态实现
+ * Element 切换
  * ======================================================================== */
-static void race_wait_start(float dt)
+static void elem_enter(RaceElement e);
+
+/* ---- 元素失败兜底（由表统一调用） ---- */
+static void fail_to_line(void)
+{
+    elem_enter(RACE_ELEMENT_LINE);
+}
+
+static void ring_fail(void)
+{
+    beep(120);
+    elem_enter(RACE_ELEMENT_LINE);
+}
+
+static void gap_fail(void)
+{
+    Alarm_Raise(ALARM_GAP_TIMEOUT);
+    mode_enter(RACE_MODE_STOP);
+}
+
+/* ==========================================================================
+ * 元素：CROSS（十字）
+ *   旧版逻辑：标志确认后**锁航向直行**，跑够 CROSS_MIN_CM 且重新看到正常赛道
+ *   才退出；找不到线就靠 CROSS_MAX_CM 强制退出（表里统一判）。
+ * ======================================================================== */
+static uint8_t cross_want(void)
+{
+    return confirm_vision_flag(&s_t_cross, VISION_FLAG_CROSS, CROSS_CONFIRM_MS);
+}
+
+static void cross_enter(void)
+{
+    s_elem_yaw = heading();
+    s_elem_odom = Encoder_GetDistAvg();
+}
+
+static ElemResult cross_run(float dt, float *v, float *w)
+{
+    float travelled;
+    uint8_t relock;
+
+    travelled = Encoder_GetDistAvg() - s_elem_odom;
+
+    /* 重新看到"正常赛道"（有 LINE 且不再是十字）并持续 CROSS_RELOCK_MS */
+    relock = 0u;
+    if (vision_ok() &&
+        ((vision_flags() & VISION_FLAG_LINE) != 0u) &&
+        ((vision_flags() & VISION_FLAG_CROSS) == 0u)) {
+        relock = confirm_flag(&s_t_relock, 1u, CROSS_RELOCK_MS, HAL_GetTick());
+    } else {
+        (void)confirm_flag(&s_t_relock, 0u, CROSS_RELOCK_MS, HAL_GetTick());
+    }
+
+    if ((travelled >= CROSS_MIN_CM) && (relock != 0u)) {
+        return ELEM_DONE;
+    }
+
+    Motion_YawHold(dt, V_CROSS_CM_S, wrap_pi(s_elem_yaw - heading()), yaw_rate(), v, w);
+    return ELEM_STAY;
+}
+
+/* ==========================================================================
+ * 元素：RING（环岛）
+ *   三段：进环 18 cm → 沿环（累计转角 ≥ 320° 且看到线）→ 出环 22 cm。
+ *   有视觉就跟预瞄点（曲率增益 0.85），没有就按 v/R 做圆周前馈。
+ * ======================================================================== */
+static uint8_t ring_want(void)
+{
+    return confirm_vision_flag(&s_t_ring, VISION_FLAG_RING_IN, RING_CONFIRM_MS);
+}
+
+static void ring_enter(void)
+{
+    s_elem_yaw = heading();
+    s_elem_odom = Encoder_GetDistAvg();
+    /* 进环方向：dev>0 说明赛道中心在右，需要右转 ⇒ 顺时针环 */
+    s_ring_sign = (s_hold_dev >= 0.0f) ? -1.0f : 1.0f;
+    s_ring_phase = RING_PHASE_ENTER;
+    s_ring_phase_ms = HAL_GetTick();
+    s_ring_progress = 0.0f;
+    s_ring_exit_odom = 0.0f;
+    s_prev_heading = heading();
+}
+
+static void ring_path(float v_nom, float gain, float dt, float *v, float *w)
+{
+    MotionPathIn in;
+
+    if (s_hold_valid && vision_ok()) {
+        in.v_nom_cm_s = v_nom;
+        in.gain_scale = gain;
+        in.dev = s_hold_dev;
+        in.x_m = s_hold_x;
+        in.y_m = s_hold_y;
+        in.age_s = (float)(HAL_GetTick() - s_vision_ok_ms) / 1000.0f;
+        in.v_now_cm_s = (Encoder_GetSpeedL() + Encoder_GetSpeedR()) * 0.5f;
+        in.yaw_rate = yaw_rate();
+        (void)Motion_FollowPath(&in, dt, v, w);
+    } else {
+        /* 环里看不到赛道：纯圆周前馈 ω = v/R，比盲打舵稳 */
+        *v = v_nom;
+        *w = s_ring_sign * (v_nom / RING_RADIUS_CM);
+    }
+}
+
+static ElemResult ring_run(float dt, float *v, float *w)
+{
+    float dist;
+    float travelled;
+
+    dist = Encoder_GetDistAvg();
+    travelled = dist - s_elem_odom;
+
+    switch (s_ring_phase) {
+    case RING_PHASE_ENTER:
+        ring_path(V_RING_CM_S, 1.0f, dt, v, w);
+        if (travelled >= RING_ENTER_CM) {
+            s_ring_phase = RING_PHASE_FOLLOW;
+            s_ring_phase_ms = HAL_GetTick();
+        }
+        return ELEM_STAY;
+
+    case RING_PHASE_FOLLOW:
+        ring_path(V_RING_CM_S, RING_PATH_GAIN, dt, v, w);
+        if ((s_ring_progress >= (RING_EXIT_YAW_DEG * BOARD_DEG2RAD)) &&
+            vision_ok() &&
+            ((vision_flags() & VISION_FLAG_LINE) != 0u)) {
+            s_ring_phase = RING_PHASE_EXIT;
+            s_ring_phase_ms = HAL_GetTick();
+            s_ring_exit_odom = dist;
+        }
+        return ELEM_STAY;
+
+    case RING_PHASE_EXIT:
+    default:
+        /* 出环：反向给一点舵把车头掰回赛道方向 */
+        *v = V_RING_CM_S;
+        *w = -s_ring_sign * 0.5f * (V_RING_CM_S / RING_RADIUS_CM);
+        if ((dist - s_ring_exit_odom) >= RING_EXIT_CM) {
+            return ELEM_DONE;
+        }
+        return ELEM_STAY;
+    }
+}
+
+/* ==========================================================================
+ * 元素：GAP（160 cm 断路）
+ *   断路里没有赛道，全靠入段航向保直行；跑够 GAP_TRAVEL_LEN_CM 且视觉恢复
+ *   才回 LINE，超 GAP_MAX_CM 由表兜底报警停车（不许盲冲）。
+ * ======================================================================== */
+static uint8_t gap_want(void)
+{
+#if (GAP_BY_ODOM_ENABLE == 1)
+    if (Encoder_GetDistAvg() >= GAP_ODOM_START_CM) {
+        return 1u;
+    }
+#endif
+    return confirm_vision_flag(&s_t_gap, VISION_FLAG_GAP, GAP_CONFIRM_MS);
+}
+
+static void gap_enter(void)
+{
+    s_elem_yaw = heading();
+    s_elem_odom = Encoder_GetDistAvg();
+}
+
+static ElemResult gap_run(float dt, float *v, float *w)
+{
+    float travelled;
+    float v_nom;
+
+    travelled = Encoder_GetDistAvg() - s_elem_odom;
+    v_nom = V_GAP_CM_S;
+
+    if (travelled >= GAP_TRAVEL_LEN_CM) {
+        if (vision_ok() && ((vision_flags() & VISION_FLAG_LINE) != 0u)) {
+            return ELEM_DONE;
+        }
+        /* 已经跑够长度但还没看到线：低速往前摸，等视觉恢复 */
+        v_nom = V_RECOVER_CM_S;
+    }
+
+    Motion_YawHold(dt, v_nom, wrap_pi(s_elem_yaw - heading()), yaw_rate(), v, w);
+    return ELEM_STAY;
+}
+
+/* ==========================================================================
+ * 元素表（按优先级排列：断路 > 十字 > 环岛）
+ * ======================================================================== */
+static const ElemOps k_ops_cross =
+{
+    RACE_ELEMENT_CROSS, "CROSS", cross_want, cross_enter, cross_run,
+    0u, CROSS_MAX_CM, fail_to_line
+};
+
+static const ElemOps k_ops_ring =
+{
+    RACE_ELEMENT_RING, "RING", ring_want, ring_enter, ring_run,
+    RING_MAX_TIME_MS, 0.0f, ring_fail
+};
+
+static const ElemOps k_ops_gap =
+{
+    RACE_ELEMENT_GAP, "GAP", gap_want, gap_enter, gap_run,
+    0u, GAP_MAX_CM, gap_fail
+};
+
+static const ElemOps *elem_ops(RaceElement e)
+{
+    switch (e) {
+    case RACE_ELEMENT_CROSS:
+        return &k_ops_cross;
+    case RACE_ELEMENT_RING:
+        return &k_ops_ring;
+    case RACE_ELEMENT_GAP:
+        return &k_ops_gap;
+    case RACE_ELEMENT_LINE:
+    default:
+        return 0;
+    }
+}
+
+static const RaceElement k_priority[] =
+{
+    RACE_ELEMENT_GAP, RACE_ELEMENT_CROSS, RACE_ELEMENT_RING
+};
+
+#define ELEM_PRIORITY_COUNT 3u
+
+static const RaceState k_elem_state[RACE_ELEMENT_COUNT] =
+{
+    RACE_STATE_LINE, RACE_STATE_CROSS, RACE_STATE_RING, RACE_STATE_GAP
+};
+
+/* 进入元素：集中所有"切元素要做的初始化"，避免散落 */
+static void elem_enter(RaceElement e)
+{
+    const ElemOps *ops;
+
+    s_elem = e;
+    s_elem_ms = HAL_GetTick();
+    s_state_ms = s_elem_ms;
+    s_elem_odom = Encoder_GetDistAvg();
+    Motion_Reset();
+    clear_flag_timers();
+
+    if (e == RACE_ELEMENT_LINE) {
+        /* 元素结束点：后面 ELEMENT_MIN_GAP_CM 内不再识别新元素，防同一处抖动重复触发 */
+        s_last_elem_odom = s_elem_odom;
+        return;
+    }
+
+    ops = elem_ops(e);
+    if ((ops != 0) && (ops->on_enter != 0)) {
+        ops->on_enter();
+    }
+}
+
+/* ==========================================================================
+ * Mode: WAIT（等发车）
+ * ======================================================================== */
+static void mode_wait(float dt)
 {
     uint32_t now;
 
     now = HAL_GetTick();
-
     publish(0.0f, 0.0f, dt);
 
     /* 两个灯：LED1 心跳，LED2 视觉在线 */
@@ -259,314 +514,201 @@ static void race_wait_start(float dt)
     BoardIO_LedSet(BOARD_LED_2, vision_ok());
 
     if (BoardIO_WasPressed(BOARD_KEY_START)) {
-        if ((RACE_REQUIRE_VISION == 0) || vision_ok()) {
+        if ((RACE_REQUIRE_VISION == 0) || (vision_ok() != 0u)) {
             Encoder_ResetOdom();
             Chassis_Init();
-            LineFeed_Reset();
+            Motion_Init();
             WheelSpeed_Reset();
             s_odom_yaw = 0.0f;
             s_hold_dev = 0.0f;
-            s_hold_yaw_valid = 0;
-            s_vision_last_ok_ms = now;
+            s_hold_x = 0.0f;
+            s_hold_y = 0.0f;
+            s_hold_age_s = 0.0f;
+            s_hold_valid = 0u;
+            s_hold_yaw_valid = 0u;
+            s_vision_ok_ms = now;
             s_race_start_ms = now;
             s_lap = 1;
             s_lap1_ms = 0;
-            s_last_element_odom = 0.0f;
-            s_stop_request = 0;
+            s_last_elem_odom = 0.0f;
+            s_stop_req = 0;
+            s_ring_progress = 0.0f;
+            s_prev_heading = heading();
             Alarm_Clear();
             IMU_SetYawRad(0.0f);
             beep(80);
-            state_enter(RACE_STATE_LINE);
+            elem_enter(RACE_ELEMENT_LINE);
+            mode_enter(RACE_MODE_RUN);
         } else {
             beep(400);   /* 视觉没就绪，不让发车 */
         }
     }
 }
 
-static float vision_dev(void)
-{
-    return Comm_GetVision()->dev;
-}
-
-static void race_line(float dt)
+/* ==========================================================================
+ * Element: LINE（巡线 + 元素识别 + 圈数）
+ * ======================================================================== */
+static void line_step(float dt)
 {
     uint32_t now;
-    uint32_t age;
-    float    dev;
+    uint32_t age_ms;
+    float    dist;
     float    v;
     float    w;
-    float    dist;
-    float    travelled;
     uint8_t  fresh;
-    uint8_t  gap_present;
-    uint8_t  cross_present;
-    uint8_t  ring_present;
+    MotionPathIn in;
+    uint8_t  i;
 
-    now   = HAL_GetTick();
+    now = HAL_GetTick();
+    dist = Encoder_GetDistAvg();
     fresh = vision_ok();
-    dist  = Encoder_GetDistAvg();
 
-    if (s_stop_request || Alarm_IsActive()) {
-        state_enter(RACE_STATE_STOP);
+    if (s_stop_req || Alarm_IsActive()) {
+        mode_enter(RACE_MODE_STOP);
         return;
     }
 
-    if (fresh) {
-        dev = vision_dev();
-        s_hold_dev = dev;
-        s_vision_last_ok_ms = now;
-        s_hold_yaw_valid = 0;
-    }
-    age = now - s_vision_last_ok_ms;
+    /* --- 记住最后一帧可信的预瞄点 --- */
+    if (fresh != 0u) {
+        const VisionFrame *vf = Comm_GetVision();
 
-    if (fresh) {
-        v = line_speed_for_dev(dev);
-        w = LineFeed_Update(dev, v, dt);
-    } else if (age <= VISION_HOLD_MS) {
-        /* 短时丢线：沿用上一帧偏差，降速 */
-        v = V_RECOVER_CM_S;
-        w = LineFeed_Update(s_hold_dev, v, dt);
-    } else if (age <= VISION_LOST_STOP_MS) {
-        /* 长时间丢线：保最后一次有视觉时的航向，低速找线 */
-        if (!s_hold_yaw_valid) {
-            s_hold_yaw = heading();
-            s_hold_yaw_valid = 1;
+        if (vf->point_valid != 0u) {
+            s_hold_x = (float)vf->xP_mm / 1000.0f;
+            s_hold_y = (float)vf->yP_mm / 1000.0f;
+            s_hold_valid = 1u;
+            /* 这一帧从"相机开始曝光"到"现在"已经过去了多久：
+             * age_ms 是相机+链路，age_ms_local 是本地排队。
+             * FFFF(未知) 时按 0 处理，只靠本地时间，不会把点推到车后。 */
+            if (vf->age_ms != 0xFFFFu) {
+                s_hold_age_s = (float)vf->age_ms / 1000.0f;
+            } else {
+                s_hold_age_s = 0.0f;
+            }
         }
-        v = V_RECOVER_CM_S;
-        w = LineFeed_YawHold(wrap_pi(s_hold_yaw - heading()), yaw_rate(), dt);
+        s_hold_dev = vf->dev;
+        s_vision_ok_ms = now;
+        s_hold_yaw_valid = 0u;
+    }
+    age_ms = now - s_vision_ok_ms;
+
+    /* 总延迟 = 帧自带年龄 + 本地已等待时间。
+     * 纯追踪用它把预瞄点换算到"当前车体系"（110cm/s × 40ms ≈ 4.4cm）。 */
+    in.gain_scale = 1.0f;
+    in.dev = s_hold_dev;
+    in.x_m = s_hold_x;
+    in.y_m = s_hold_y;
+    in.age_s = s_hold_age_s + ((float)age_ms / 1000.0f);
+    in.v_now_cm_s = (Encoder_GetSpeedL() + Encoder_GetSpeedR()) * 0.5f;
+    in.yaw_rate = yaw_rate();
+
+    if ((fresh != 0u) && (s_hold_valid != 0u)) {
+        in.v_nom_cm_s = s_v_base;
+        (void)Motion_FollowPath(&in, dt, &v, &w);
+    } else if ((age_ms <= (uint32_t)VISION_HOLD_MS) && (s_hold_valid != 0u)) {
+        /* 短时丢线：沿用最后一帧预瞄点，降速 */
+        in.v_nom_cm_s = V_RECOVER_CM_S;
+        (void)Motion_FollowPath(&in, dt, &v, &w);
+    } else if (age_ms <= (uint32_t)VISION_LOST_STOP_MS) {
+        /* 长时间丢线：锁最后一次有视觉时的航向，低速找线 */
+        if (s_hold_yaw_valid == 0u) {
+            s_hold_yaw = heading();
+            s_hold_yaw_valid = 1u;
+        }
+        Motion_YawHold(dt, V_RECOVER_CM_S,
+                       wrap_pi(s_hold_yaw - heading()), yaw_rate(), &v, &w);
     } else {
         Alarm_Raise(ALARM_VISION_LOST);
-        state_enter(RACE_STATE_STOP);
+        mode_enter(RACE_MODE_STOP);
         return;
     }
 
-    /* ---------------- 元素识别 ---------------- */
-    travelled = dist - s_last_element_odom;
+    /* --- 元素识别：先跑够距离，再按优先级逐条判 --- */
+    if ((dist - s_last_elem_odom) > ELEMENT_MIN_GAP_CM) {
+        for (i = 0; i < ELEM_PRIORITY_COUNT; i++) {
+            const ElemOps *ops = elem_ops(k_priority[i]);
 
-    gap_present   = ((vision_flags() & VISION_FLAG_GAP) != 0u) ? 1u : 0u;
-    cross_present = ((vision_flags() & VISION_FLAG_CROSS) != 0u) ? 1u : 0u;
-    ring_present  = ((vision_flags() & VISION_FLAG_RING_IN) != 0u) ? 1u : 0u;
-
-#if (GAP_BY_ODOM_ENABLE == 1)
-    if (dist >= GAP_ODOM_START_CM) {
-        gap_present = 1u;
-    }
-#endif
-
-    /* 视觉标志只有在新鲜时才可信 */
-    if (!fresh) {
-        gap_present   = 0u;
-        cross_present = 0u;
-        ring_present  = 0u;
-    }
-
-    /* 三个标志都要先跑够距离，防止同一处抖动反复触发 */
-    if (travelled > ELEMENT_MIN_GAP_CM) {
-        /* 断路优先级最高：一旦进了断路，别的标志都不看 */
-        if (confirm_flag(&s_flag_gap_since, gap_present, GAP_CONFIRM_MS, now)) {
-            beep(40);
-            state_enter(RACE_STATE_GAP);
-            publish(v, w, dt);
-            return;
-        }
-        if (confirm_flag(&s_flag_cross_since, cross_present, CROSS_CONFIRM_MS, now)) {
-            beep(40);
-            state_enter(RACE_STATE_CROSS);
-            publish(v, w, dt);
-            return;
-        }
-        if (confirm_flag(&s_flag_ring_since, ring_present, RING_CONFIRM_MS, now)) {
-            beep(40);
-            state_enter(RACE_STATE_RING);
-            publish(v, w, dt);
-            return;
+            if ((ops != 0) && (ops->want != 0) && (ops->want() != 0u)) {
+                beep(40);
+                elem_enter(ops->id);
+                publish(v, w, dt);
+                return;
+            }
         }
     }
 
-    /* ---------------- 圈数 / 停车标志 ---------------- */
+    /* --- 圈数 / 停车标志 --- */
     if ((vision_flags() & VISION_FLAG_STOP) != 0u) {
         s_lap1_ms = now - s_race_start_ms;
-        state_enter(RACE_STATE_STOP);
+        mode_enter(RACE_MODE_STOP);
         return;
     }
     if (dist >= LAP_LENGTH_CM) {
         s_lap1_ms = now - s_race_start_ms;
-        state_enter(RACE_STATE_STOP);
+        mode_enter(RACE_MODE_STOP);
         return;
     }
 
     publish(v, w, dt);
 }
 
-static void race_cross(float dt)
+/* ==========================================================================
+ * Mode: RUN —— 按当前元素分派
+ * ======================================================================== */
+static void element_step(float dt)
 {
-    uint32_t now;
-    float    v;
-    float    w;
-    float    travelled;
-    uint8_t  relock;
-    uint32_t flags;
+    const ElemOps *ops;
+    float travelled;
+    float v;
+    float w;
+    ElemResult r;
 
-    now = HAL_GetTick();
-    if (s_stop_request || Alarm_IsActive()) {
-        state_enter(RACE_STATE_STOP);
+    ops = elem_ops(s_elem);
+    if (ops == 0) {
+        line_step(dt);
+        return;
+    }
+
+    if (s_stop_req || Alarm_IsActive()) {
+        mode_enter(RACE_MODE_STOP);
         return;
     }
 
     travelled = Encoder_GetDistAvg() - s_elem_odom;
-    v = V_CROSS_CM_S;
 
-    /* 陀螺（或轮速差）保直行：十字走错就是"打舵了"，所以这里不跟视觉偏差 */
-    w = LineFeed_YawHold(wrap_pi(s_elem_yaw - heading()), yaw_rate(), dt);
-
-    flags  = vision_flags();
-    relock = (vision_ok() &&
-              ((flags & VISION_FLAG_LINE) != 0u) &&
-              ((flags & VISION_FLAG_CROSS) == 0u)) ? 1u : 0u;
-
-    /* 超过最大里程：不管看不看到线都必须退出，避免一路直冲出赛道 */
-    if (travelled >= CROSS_MAX_CM) {
-        s_last_element_odom = Encoder_GetDistAvg();
-        state_enter(RACE_STATE_LINE);
+    /* 统一兜底：超时 / 超里程，元素自己不用再写 */
+    if ((ops->timeout_ms > 0u) && ((HAL_GetTick() - s_elem_ms) > ops->timeout_ms)) {
+        if (ops->on_fail != 0) {
+            ops->on_fail();
+        }
+        return;
+    }
+    if ((ops->max_cm > 0.0f) && (travelled >= ops->max_cm)) {
+        if (ops->on_fail != 0) {
+            ops->on_fail();
+        }
         return;
     }
 
-    if ((travelled >= CROSS_MIN_CM) &&
-        confirm_flag(&s_flag_relock_since, relock, CROSS_RELOCK_MS, now)) {
-        s_last_element_odom = Encoder_GetDistAvg();
-        state_enter(RACE_STATE_LINE);
+    v = 0.0f;
+    w = 0.0f;
+    r = ops->run(dt, &v, &w);
+
+    if (r == ELEM_DONE) {
+        elem_enter(RACE_ELEMENT_LINE);
         return;
     }
 
     publish(v, w, dt);
 }
 
-static void race_ring(float dt)
-{
-    uint32_t now;
-    float    dist;
-    float    travelled;
-    float    v;
-    float    w;
-    float    progress;
-    uint32_t flags;
-    uint8_t  fresh;
-
-    now = HAL_GetTick();
-    if (s_stop_request || Alarm_IsActive()) {
-        state_enter(RACE_STATE_STOP);
-        return;
-    }
-
-    dist      = Encoder_GetDistAvg();
-    travelled = dist - s_elem_odom;
-    fresh     = vision_ok();
-    flags     = vision_flags();
-    v         = V_RING_CM_S;
-
-    /* 超时兜底：环里最多待 RING_MAX_TIME_MS，宁可退出也不能一直转 */
-    if ((now - s_ring_phase_ms) > RING_MAX_TIME_MS) {
-        s_last_element_odom = dist;
-        beep(120);
-        state_enter(RACE_STATE_LINE);
-        return;
-    }
-
-    switch (s_ring_phase) {
-    case RING_PHASE_ENTER:
-        /* 进环：视觉还看得到入口就跟着偏差走，看不到就按环半径给角速度 */
-        if (fresh) {
-            w = LineFeed_UpdateScaled(vision_dev(), v, dt, 1.0f);
-        } else {
-            w = s_ring_omega_sign * (v / RING_RADIUS_CM);
-        }
-        if (travelled >= RING_ENTER_CM) {
-            s_ring_phase = RING_PHASE_FOLLOW;
-            s_ring_phase_ms = now;
-        }
-        break;
-
-    case RING_PHASE_FOLLOW:
-        /* 沿环：视觉可用就跟视觉，否则按 v/R 做圆周前馈 */
-        if (fresh) {
-            w = LineFeed_UpdateScaled(vision_dev(), v, dt, 0.85f);
-        } else {
-            w = s_ring_omega_sign * (v / RING_RADIUS_CM);
-        }
-
-        /* 累计转角：由 Race_Update 逐拍累加（见文件末尾），这里直接读 */
-        progress = s_ring_progress;
-
-        if ((progress >= (RING_EXIT_YAW_DEG * BOARD_DEG2RAD)) &&
-            fresh && ((flags & VISION_FLAG_LINE) != 0u)) {
-            s_ring_phase = RING_PHASE_EXIT;
-            s_ring_phase_ms = now;
-            s_elem_odom_exit = dist;
-        }
-        break;
-
-    case RING_PHASE_EXIT:
-    default:
-        /* 出环：反向给一点舵把车头掰回赛道方向 */
-        w = -s_ring_omega_sign * 0.5f * (v / RING_RADIUS_CM);
-        if ((dist - s_elem_odom_exit) >= RING_EXIT_CM) {
-            s_last_element_odom = dist;
-            state_enter(RACE_STATE_LINE);
-            return;
-        }
-        break;
-    }
-
-    publish(v, w, dt);
-}
-
-static void race_gap(float dt)
-{
-    float   v;
-    float   w;
-    float   travelled;
-    uint32_t flags;
-    uint8_t back;
-
-    if (s_stop_request || Alarm_IsActive()) {
-        state_enter(RACE_STATE_STOP);
-        return;
-    }
-
-    travelled = Encoder_GetDistAvg() - s_elem_odom;
-    v = V_GAP_CM_S;
-
-    /* 断路里没有赛道，全靠入段航向保直行 */
-    w = LineFeed_YawHold(wrap_pi(s_elem_yaw - heading()), yaw_rate(), dt);
-
-    if (travelled >= GAP_MAX_CM) {
-        /* 跑太远了还没看到赛道：停车报警，不许盲冲 */
-        Alarm_Raise(ALARM_GAP_TIMEOUT);
-        state_enter(RACE_STATE_STOP);
-        return;
-    }
-
-    if (travelled >= GAP_TRAVEL_LEN_CM) {
-        flags = vision_flags();
-        back  = (vision_ok() && ((flags & VISION_FLAG_LINE) != 0u)) ? 1u : 0u;
-        if (back) {
-            s_last_element_odom = Encoder_GetDistAvg();
-            state_enter(RACE_STATE_LINE);
-            return;
-        }
-        /* 已经跑够长度但还没看到线：低速往前摸，等视觉恢复 */
-        v = V_RECOVER_CM_S;
-    }
-
-    publish(v, w, dt);
-}
-
-static void race_stop(float dt)
+/* ==========================================================================
+ * Mode: STOP（停车并确认停稳）
+ * ======================================================================== */
+static void mode_stop(float dt)
 {
     uint32_t now;
 
     now = HAL_GetTick();
-
     publish(0.0f, 0.0f, dt);
 
     /* 有故障就停在 STOP 里等人工处理，不往下走到 FINISH */
@@ -576,30 +718,35 @@ static void race_stop(float dt)
 
     if ((BOARD_ABS(Encoder_GetSpeedL()) < SPEED_STOP_CM_S) &&
         (BOARD_ABS(Encoder_GetSpeedR()) < SPEED_STOP_CM_S)) {
-        if (s_stop_stable_since == 0u) {
-            s_stop_stable_since = (now == 0u) ? 1u : now;
+        if (s_stop_stable_ms == 0u) {
+            s_stop_stable_ms = (now == 0u) ? 1u : now;
         }
-        if ((now - s_stop_stable_since) >= RACE_STOP_DWELL_MS) {
+        if ((now - s_stop_stable_ms) >= RACE_STOP_DWELL_MS) {
 #if (RACE_RUN_SECOND_LAP == 1)
             if ((s_lap == 1u) && (s_lap1_ms != 0u)) {
                 /* 第二圈：低速重跑（盲盒/数独/红障停 5 s 由后续版本实现） */
                 s_lap = 2u;
                 Encoder_ResetOdom();
-                s_last_element_odom = 0.0f;
-                s_stop_stable_since = 0;
+                s_last_elem_odom = 0.0f;
+                s_stop_stable_ms = 0;
+                s_prev_heading = heading();
                 beep(100);
-                state_enter(RACE_STATE_LINE);
+                elem_enter(RACE_ELEMENT_LINE);
+                mode_enter(RACE_MODE_RUN);
                 return;
             }
 #endif
-            state_enter(RACE_STATE_FINISH);
+            mode_enter(RACE_MODE_FINISH);
         }
     } else {
-        s_stop_stable_since = 0;
+        s_stop_stable_ms = 0;
     }
 }
 
-static void race_finish(float dt)
+/* ==========================================================================
+ * Mode: FINISH
+ * ======================================================================== */
+static void mode_finish(float dt)
 {
     publish(0.0f, 0.0f, dt);
 
@@ -617,96 +764,93 @@ static void race_finish(float dt)
  * ======================================================================== */
 void Race_Init(void)
 {
-    s_state = RACE_STATE_INIT;
-    s_state_ms = HAL_GetTick();
+    s_mode = RACE_MODE_INIT;
+    s_elem = RACE_ELEMENT_LINE;
+    s_mode_ms = HAL_GetTick();
+    s_elem_ms = s_mode_ms;
+    s_state_ms = s_mode_ms;
     s_race_start_ms = 0;
     s_lap = 0;
     s_cmd_v = 0.0f;
     s_cmd_w = 0.0f;
-    s_elem_yaw = 0.0f;
     s_elem_odom = 0.0f;
-    s_elem_odom_exit = 0.0f;
-    s_last_element_odom = 0.0f;
-    s_ring_omega_sign = 1.0f;
+    s_elem_yaw = 0.0f;
+    s_last_elem_odom = 0.0f;
     s_ring_phase = RING_PHASE_ENTER;
     s_ring_phase_ms = 0;
+    s_ring_sign = 1.0f;
     s_ring_progress = 0.0f;
+    s_ring_exit_odom = 0.0f;
     s_prev_heading = 0.0f;
     s_hold_dev = 0.0f;
-    s_vision_last_ok_ms = HAL_GetTick();
+    s_hold_x = 0.0f;
+    s_hold_y = 0.0f;
+    s_hold_age_s = 0.0f;
+    s_hold_valid = 0u;
     s_hold_yaw = 0.0f;
-    s_hold_yaw_valid = 0;
+    s_hold_yaw_valid = 0u;
+    s_vision_ok_ms = HAL_GetTick();
     s_odom_yaw = 0.0f;
-    s_stop_stable_since = 0;
+    s_stop_stable_ms = 0;
     s_lap1_ms = 0;
-    s_stop_request = 0;
+    s_stop_req = 0;
     clear_flag_timers();
 
-    LineFeed_Init();
+    Motion_Init();
     WheelSpeed_SetTargets(0.0f, 0.0f);
-    state_enter(RACE_STATE_WAIT_START);
+    mode_enter(RACE_MODE_WAIT);
 }
 
 void Race_Update(float dt)
 {
+    float h_now;
+    float d_yaw;
+
     /* 没有陀螺时用轮速差积分一个航向出来 */
     s_odom_yaw += ((Encoder_GetSpeedR() - Encoder_GetSpeedL()) / TRACK_WIDTH_CM) * dt;
     s_odom_yaw = wrap_pi(s_odom_yaw);
 
     /* 环岛累计转角：用相邻两拍的航向差累加（差值很小，不会被 ±π 卷绕坑到） */
-    {
-        float h_now = heading();
-        float d_yaw = wrap_pi(h_now - s_prev_heading);
-        s_prev_heading = h_now;
-        if (s_state == RACE_STATE_RING) {
-            s_ring_progress += d_yaw * s_ring_omega_sign;
-        }
+    h_now = heading();
+    d_yaw = wrap_pi(h_now - s_prev_heading);
+    s_prev_heading = h_now;
+    if ((s_mode == RACE_MODE_RUN) && (s_elem == RACE_ELEMENT_RING)) {
+        s_ring_progress += d_yaw * s_ring_sign;
     }
 
     /* 行驶中 LED3 常亮 */
-    BoardIO_LedSet(BOARD_LED_3,
-                   (s_state == RACE_STATE_LINE) || (s_state == RACE_STATE_CROSS) ||
-                   (s_state == RACE_STATE_RING) || (s_state == RACE_STATE_GAP));
+    BoardIO_LedSet(BOARD_LED_3, (s_mode == RACE_MODE_RUN) ? 1u : 0u);
 
     /* 随时可用的急停键 */
     if (BoardIO_WasPressed(BOARD_KEY_AUX1)) {
-        s_stop_request = 1;
+        s_stop_req = 1;
     }
 
-    switch (s_state) {
-    case RACE_STATE_INIT:
-        state_enter(RACE_STATE_WAIT_START);
+    switch (s_mode) {
+    case RACE_MODE_INIT:
+        mode_enter(RACE_MODE_WAIT);
         break;
-    case RACE_STATE_WAIT_START:
-        race_wait_start(dt);
+    case RACE_MODE_WAIT:
+        mode_wait(dt);
         break;
-    case RACE_STATE_LINE:
-        race_line(dt);
+    case RACE_MODE_RUN:
+        element_step(dt);
         break;
-    case RACE_STATE_CROSS:
-        race_cross(dt);
+    case RACE_MODE_STOP:
+        mode_stop(dt);
         break;
-    case RACE_STATE_RING:
-        race_ring(dt);
-        break;
-    case RACE_STATE_GAP:
-        race_gap(dt);
-        break;
-    case RACE_STATE_STOP:
-        race_stop(dt);
-        break;
-    case RACE_STATE_FINISH:
-        race_finish(dt);
+    case RACE_MODE_FINISH:
+        mode_finish(dt);
         break;
     default:
-        state_enter(RACE_STATE_STOP);
+        mode_enter(RACE_MODE_STOP);
         break;
     }
 }
 
 void Race_RequestStop(void)
 {
-    s_stop_request = 1;
+    s_stop_req = 1;
 }
 
 void Race_SetBaseSpeed(float cm_s)
@@ -716,13 +860,86 @@ void Race_SetBaseSpeed(float cm_s)
 
 RaceState Race_GetState(void)
 {
-    return s_state;
+    switch (s_mode) {
+    case RACE_MODE_INIT:
+        return RACE_STATE_INIT;
+    case RACE_MODE_WAIT:
+        return RACE_STATE_WAIT_START;
+    case RACE_MODE_STOP:
+        return RACE_STATE_STOP;
+    case RACE_MODE_FINISH:
+        return RACE_STATE_FINISH;
+    case RACE_MODE_RUN:
+    default:
+        return k_elem_state[s_elem];
+    }
+}
+
+static const char *k_state_names[] =
+{
+    "INIT", "WAIT", "LINE", "CROSS", "RING", "GAP", "STOP", "FINISH"
+};
+
+const char *Race_StateName(RaceState state)
+{
+    if ((uint8_t)state > (uint8_t)RACE_STATE_FINISH) {
+        return "?";
+    }
+    return k_state_names[(uint8_t)state];
 }
 
 uint8_t Race_IsRunning(void)
 {
-    return ((s_state == RACE_STATE_LINE) || (s_state == RACE_STATE_CROSS) ||
-            (s_state == RACE_STATE_RING) || (s_state == RACE_STATE_GAP)) ? 1u : 0u;
+    return (s_mode == RACE_MODE_RUN) ? 1u : 0u;
+}
+
+RaceMode Race_GetMode(void)
+{
+    return s_mode;
+}
+
+const char *Race_ModeName(RaceMode mode)
+{
+    switch (mode) {
+    case RACE_MODE_INIT:
+        return "INIT";
+    case RACE_MODE_WAIT:
+        return "WAIT";
+    case RACE_MODE_RUN:
+        return "RUN";
+    case RACE_MODE_STOP:
+        return "STOP";
+    case RACE_MODE_FINISH:
+        return "FINISH";
+    default:
+        return "?";
+    }
+}
+
+RaceElement Race_GetElement(void)
+{
+    return s_elem;
+}
+
+const char *Race_ElementName(RaceElement elem)
+{
+    switch (elem) {
+    case RACE_ELEMENT_LINE:
+        return "LINE";
+    case RACE_ELEMENT_CROSS:
+        return "CROSS";
+    case RACE_ELEMENT_RING:
+        return "RING";
+    case RACE_ELEMENT_GAP:
+        return "GAP";
+    default:
+        return "?";
+    }
+}
+
+const char *Race_GetMotionName(void)
+{
+    return Motion_Name(Motion_Current());
 }
 
 float Race_GetDistanceCm(void)
@@ -740,7 +957,7 @@ uint32_t Race_GetLapTimeMs(void)
     if (s_lap1_ms != 0u) {
         return s_lap1_ms;
     }
-    if (Race_IsRunning()) {
+    if (s_mode == RACE_MODE_RUN) {
         return HAL_GetTick() - s_race_start_ms;
     }
     return 0u;

@@ -10,7 +10,7 @@
   *          - 无线口仍然是 ASCII 行协议，逐字节拼行再解析。
   *
   *          环形缓冲是单生产（中断）/单消费（主循环）模型，head/tail 用
-  *          volatile uint16_t，Cortex-M4 上读写是原子的，不需要关中断。
+  *          volatile uint16_t，Cortex-M4 上读写是原子的，不需要关中断。           
   ******************************************************************************
   */
 #include <stdio.h>
@@ -141,7 +141,7 @@ static void vision_take(const GlWireMessage *m, uint32_t now)
 
     s_vision.seq      = m->sequence;
     s_vision.stamp_ms = now;
-    s_vision.frames++;
+    s_vision.frames++;     
 
     /* --- 导航字段原样保留，供 M3 纯追踪 / 延迟补偿使用 --- */
     s_vision.xP_mm       = m->xP_mm;

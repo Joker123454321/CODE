@@ -51,8 +51,9 @@
 | `motion.c/h` | **M2 运动原语层**：`PATH / YAW_HOLD / STOP`，唯一的 (v, ω) 出口 | `Motion_FollowPath/Motion_YawHold/Motion_Stop` |
 | `line_follow.c/h` | 保航向 PID（`YAW_HOLD` 用）+ `PURSUIT_ENABLE=0` 时的旧外环兜底 | `LineFeed_YawHold/LineFeed_UpdateScaled` |
 | `comm.c/h` | 视觉帧解析（UART_3，二进制 29 B）+ 无线调参（UART_0）+ VOFA 波形 + TYPE=03 反馈 | `Comm_Poll/Comm_GetVision/Comm_GetPoint/Comm_SendFeedback` |
-| `../comm/gl_*` | **协议层**（与图像组共用的同一份源码，不要复制） | `gl_wire_*` / `gl_vision_receiver_*` / `gl_feedback_*` |
-| `gl_*_port.c` | 上述协议文件的**编译入口**，每个文件只有一行 `#include`（原因见第 10 节） | — |
+| `gl_protocol.h/.c` | **协议层**：帧编解码 + CRC16/CCITT-FALSE + 字节流解析（滑窗纠错） | `gl_wire_*` |
+| `gl_vision_receiver.h/.c` | **协议层**：新鲜度（接收超时 + age_ms）+ seq 去重 | `gl_vision_receiver_*` |
+| `gl_feedback_protocol.h/.c` | **协议层**：反向 TYPE=03 编码 | `gl_feedback_*` |
 | `imu.c/h` | 陀螺航向积分 + 静止零偏自校准 | `IMU_GetYawRad/IMU_GetYawRate` |
 | `race.c/h` | **决策层**：Mode × Element × Motion，元素表驱动 | `Race_Update(dt)` / `Race_GetMode/Element` |
 | `board_io.c/h` | `NEUQ_GPIO`+`NEUQ_PWM`+`NEUQ_ADC`：按键、灯、蜂鸣器、电池 | `BoardIO_WasPressed` |
@@ -176,8 +177,9 @@ D 项     = Kd × (Ek-Ek1)  ← 不除 dt
 5. **内环闭环**：`WHEEL_LOOP_ENABLE` 改回 1，`WHEEL_KP=0, WHEEL_KI=0.8` 起步，
    VOFA 看"目标轮速/实测轮速"两条曲线同速跟随，再逐步加 `WHEEL_KP`（先把 Ki 调到 2~3，再加 Kp）。
 6. **底盘验收四组指令**：两轮同速直行、只给左轮、只给右轮、全部归零 —— 看是否跑偏、停得住。
-7. **模拟视觉**：用串口助手按第 5 节协议发 `V,0,33,1` 之类的假帧，
-   验证巡线方向（dev 给正，车应该往右打舵）以及十字/环岛/断路的状态切换。
+7. **模拟视觉**：用串口助手按第 5 节的 **29 字节二进制帧**造假帧
+   （`PROTOCOL.md` §6 有三组可直接复制的十六进制对拍数据），
+   验证巡线方向与十字/环岛/断路的状态切换。
 8. **装摄像头**后再定增益、帧率、触发距离。
 
 ---
@@ -186,14 +188,18 @@ D 项     = Kd × (Ek-Ek1)  ← 不除 dt
 
 物理层：UART4，PC10=STM32_TX，PC11=STM32_RX，**115200 8N1**，共地。
 
-帧格式以 `comm/PROTOCOL.md` 为准（29 字节二进制，TYPE=01）。协议实现**直接复用**
-`comm/` 目录里的三个文件，本工程不复制、不改写：
+帧格式以 `comm/PROTOCOL.md` 为准（29 字节二进制，TYPE=01）。协议实现是**本工程自己的**
+源文件（图像组一次性交付后迁入，见 `comm/README.md`）：
 
 ```text
-comm/gl_protocol.h/.c            帧编解码 + CRC16/CCITT-FALSE + 字节流解析（含滑窗纠错）
-comm/gl_vision_receiver.h/.c     新鲜度（接收超时 + age_ms）+ seq 去重
-comm/gl_feedback_protocol.h/.c   反向 TYPE=03 运动/圈数回传
+CODE/gl_protocol.h/.c            帧编解码 + CRC16/CCITT-FALSE + 字节流解析（含滑窗纠错）
+CODE/gl_vision_receiver.h/.c     新鲜度（接收超时 + age_ms）+ seq 去重
+CODE/gl_feedback_protocol.h/.c   反向 TYPE=03 运动/圈数回传
 ```
+
+> ⚠ **文件在 `CODE/` 不等于可以随便改**：这三个文件的帧结构、字段顺序、坐标符号
+> 仍然是两端共同约定。任何会改变线上字节的修改（加字段、改语义、调顺序）
+> **必须同时通知图像组并更新 `comm/PROTOCOL.md`**，否则现场对不上而且两边都不报错。
 
 | 方向 | 帧 | 内容 |
 |------|----|------|
@@ -425,22 +431,22 @@ EIDE（VS Code）打开工程，目标 `NEUQ_STM32F407VET6_Opensource_Library`�
 
 > `CODE/` 在 `.eide/eide.yml` 的 `srcDirs` 里，**在 `CODE/` 下新增 .c 不需要改工程文件**。
 >
-> ⚠ **`comm/` 不能加进 `srcDirs`**：EIDE 只收集工程目录（`MDK-ARM/`）内的源文件，
-> 写 `../../comm` 会让 EIDE 把这一行悄悄丢掉，结果是链接期报
-> `L6218E: Undefined symbol gl_wire_* / gl_vision_receiver_* / gl_feedback_encode`。
-> 正确做法是 `CODE/` 里的三个一行移植入口（**不要改它们的内容**）：
+> 协议层的 6 个文件（`gl_protocol` / `gl_vision_receiver` / `gl_feedback_protocol` 的 `.h/.c`）
+> 已经从 `comm/` **迁入 `CODE/`**，所以工程配置里既不需要 `../../comm`，也不需要移植入口：
 >
 > ```text
-> CODE/gl_protocol_port.c           #include "../../comm/gl_protocol.c"
-> CODE/gl_vision_receiver_port.c    #include "../../comm/gl_vision_receiver.c"
-> CODE/gl_feedback_port.c           #include "../../comm/gl_feedback_protocol.c"
+> srcDirs   : ../Library  ../User  ../CODE        ← 不在工程目录之外的源文件，EIDE 收不到
+> incList   : 不需要 ../../comm（头文件就在 CODE/ 里）
+> excludeList: 不需要排除 comm/ 下的任何文件（comm/ 已不是源目录）
 > ```
 >
-> 这样协议源码仍然只有 `comm/` 一份（图像组改了什么这边自动跟上），
-> 又保证任何构建系统都能编到它；三个入口是独立编译单元，
-> `gl_protocol.c` 与 `gl_feedback_protocol.c` 里同名的 static 辅助函数不会冲突。
-> 头文件路径不受此限制：`incList` 里的 `../../comm` 是生效的，所以
-> `#include "gl_protocol.h"` 直接可用。
+> **为什么不能把 `comm/` 写进 `srcDirs`**：EIDE 只收集工程目录（`MDK-ARM/`）内的源文件，
+> 写 `../../comm` 会被**静默丢掉**，结果是编译全绿、链接期报
+> `L6218E: Undefined symbol gl_wire_* / gl_vision_receiver_* / gl_feedback_encode`。
+> 这类错误最费时间，因为它长得不像配置问题。
+>
+> 迁移后 `comm/` 只保留**香橙派侧文件 + 协议文档**（`PROTOCOL.md`、`vision_serial.*` 等），
+> 不再参与固件编译；升级流程和注意事项见 `comm/README.md`。
 >
 > 仓库自带的 `MDK-ARM/*.uvprojx` 是 CubeMX 生成的旧工程，里面没有 NEUQ 库和 User 文件，不要用它编译。
 
@@ -456,13 +462,13 @@ EIDE（VS Code）打开工程，目标 `NEUQ_STM32F407VET6_Opensource_Library`�
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1
 ```
 
-手工编译也可以（注意：**必须把 `comm/` 的协议文件当作独立编译单元**，
+手工编译也可以（注意：**`gl_*.c` 必须当作独立编译单元**，
 它们各有同名的 static 辅助函数，拼进同一个文件会重定义）：
 
 ```bat
 set LIB=Library\NEUQ_lib
-set INC=-I tests\host -I CODE -I ..\comm -I %LIB%\NEUQ_lib_Driver -I %LIB%\NEUQ_lib_APP -I %LIB%\NEUQ_lib_Device -I %LIB%\NEUQ_lib_Debug
-set COMM=..\comm\gl_protocol.c ..\comm\gl_vision_receiver.c ..\comm\gl_feedback_protocol.c
+set INC=-I tests\host -I CODE -I %LIB%\NEUQ_lib_Driver -I %LIB%\NEUQ_lib_APP -I %LIB%\NEUQ_lib_Device -I %LIB%\NEUQ_lib_Debug
+set COMM=CODE\gl_protocol.c CODE\gl_vision_receiver.c CODE\gl_feedback_protocol.c
 
 gcc -std=c99 %INC% tests\host\all_motion.c -o motion_test.exe   :: 纯追踪 + 差速饱和
 gcc -std=c99 %INC% tests\host\all.c        -o race_test.exe     :: 状态机 + 外环
@@ -491,7 +497,22 @@ gcc -std=c99 %INC% %COMM% tests\host\all_comm.c -o comm_test.exe :: 协议
 
 ## 12. 变更记录
 
-### M3（纯追踪 + 曲率前馈）—— 本次
+### M4a（协议文件迁入工程）—— 本次
+
+1. **6 个协议文件从 `comm/` 真移动到 `CODE/`**（`gl_protocol` / `gl_vision_receiver` /
+   `gl_feedback_protocol` 的 `.h/.c`）。交付包是一次性的，改我们这份不影响图像组那边，
+   所以"单副本"才是对的：省掉移植入口的间接层，工程配置也回到最朴素的状态。
+2. **删掉 `CODE/gl_*_port.c`** 三个一行 `#include` 入口。
+3. **`.eide/eide.yml` 清理**：`incList` 去掉 `../../comm`，`excludeList` 去掉三条
+   `../../comm/*`（`comm/` 已不再是源目录）。
+4. **`comm/` 只保留香橙派侧文件 + 协议文档**，新增 `comm/README.md`：
+   说明哪 6 个文件搬到哪、升级流程、以及**改文件≠改协议**的红线。
+5. **测试脚本同步**：`run_tests.ps1` 的 include 与协议源路径改为 `CODE/`。
+
+> ⚠ 迁走的是文件，不是契约。`CODE/gl_protocol.h` 里的帧结构/字段顺序/坐标符号
+> 仍然是两端共同约定，改线上字节必须同时通知图像组并更新 `comm/PROTOCOL.md`。
+
+### M3（纯追踪 + 曲率前馈）
 
 1. **新增 `pursuit.c/h`**：延迟补偿 → `κ = 2yP/(xP²+yP²)` → 曲率限速 → 前馈 `ω_ff=(v/100)·κ`
    → 角速度环（陀螺阻尼）。**延迟补偿用的是"帧自带 age_ms + 本地等待时间"**，
@@ -505,7 +526,7 @@ gcc -std=c99 %INC% %COMM% tests\host\all_comm.c -o comm_test.exe :: 协议
 5. **VOFA 扩到 12 通道**：新增 κ 与曲率限速；ch5 改为"实际下发 ω"（含饱和回退后的值）。
 6. **保险开关 `PURSUIT_ENABLE`**：改成 0 立刻退回旧的 `dev → 库 PID` 外环，代码不用回滚。
 
-### M2（三层状态机 + 元素表）—— 本次
+### M2（三层状态机 + 元素表）
 
 1. **拆成 Mode × Element × Motion**：Mode 管仲裁与安全，Element 管几何，Motion 管打舵。
    "十字"和"断路"不再各占一个状态 —— 它们共用 `YAW_HOLD` 原语。

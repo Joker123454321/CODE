@@ -131,14 +131,17 @@ static void control_handle_serial(void)
 
     cmd = Comm_TakeCommand();
     if (cmd == 'S') {
+        /* 末尾的 G<tilt> 是上电时测到的车体倾角（度），正常平放 < 5°。
+         * 追加在最后，不影响按前几段解析的旧脚本。 */
         (void)snprintf(buf, sizeof(buf),
-                       "ST,%s,L%d,D%d,T%d,V%d,A%s\r\n",
+                       "ST,%s,L%d,D%d,T%d,V%d,A%s,G%d\r\n",
                        Race_StateName(Race_GetState()),
                        (int)Race_GetLap(),
                        (int)Race_GetDistanceCm(),
                        (int)Race_GetLapTimeMs(),
                        (int)Comm_GetVision()->frames,
-                       Alarm_Name(Alarm_GetCode()));
+                       Alarm_Name(Alarm_GetCode()),
+                       (int)IMU_GetTiltDeg());
         Comm_SendText(buf);
     } else if (cmd == 'R') {
         Alarm_Clear();

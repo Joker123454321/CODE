@@ -50,11 +50,11 @@
 | `pursuit.c/h` | **M3 纯追踪**：延迟补偿 → κ → 曲率限速 → 前馈 ω → 角速度环 | `Pursuit_Step/Pursuit_Reset` |
 | `motion.c/h` | **M2 运动原语层**：`PATH / YAW_HOLD / STOP`，唯一的 (v, ω) 出口 | `Motion_FollowPath/Motion_YawHold/Motion_Stop` |
 | `line_follow.c/h` | 保航向 PID（`YAW_HOLD` 用）+ `PURSUIT_ENABLE=0` 时的旧外环兜底 | `LineFeed_YawHold/LineFeed_UpdateScaled` |
-| `comm.c/h` | 视觉帧解析（UART_3，二进制 29 B）+ 无线调参（UART_0）+ VOFA 波形 + TYPE=03 反馈 | `Comm_Poll/Comm_GetVision/Comm_GetPoint/Comm_SendFeedback` |
+| `comm.c/h` | 视觉帧解析（UART_3，二进制 29 B）+ 无线调参（UART_0）+ VOFA 波形 + TYPE=03 反馈；接收缓冲用库的 `NEUQ_FIFO` | `Comm_Poll/Comm_GetVision/Comm_GetPoint/Comm_SendFeedback` |
 | `gl_protocol.h/.c` | **协议层**：帧编解码 + CRC16/CCITT-FALSE + 字节流解析（滑窗纠错） | `gl_wire_*` |
 | `gl_vision_receiver.h/.c` | **协议层**：新鲜度（接收超时 + age_ms）+ seq 去重 | `gl_vision_receiver_*` |
 | `gl_feedback_protocol.h/.c` | **协议层**：反向 TYPE=03 编码 | `gl_feedback_*` |
-| `imu.c/h` | 陀螺航向积分 + 静止零偏自校准 | `IMU_GetYawRad/IMU_GetYawRate` |
+| `imu.c/h` | 陀螺航向积分 + 静止零偏自校准 + **加速度计重力/倾角自检** | `IMU_GetYawRad/IMU_GetYawRate/IMU_GetTiltDeg` |
 | `race.c/h` | **决策层**：Mode × Element × Motion，元素表驱动 | `Race_Update(dt)` / `Race_GetMode/Element` |
 | `board_io.c/h` | `NEUQ_GPIO`+`NEUQ_PWM`+`NEUQ_ADC`：按键、灯、蜂鸣器、电池 | `BoardIO_WasPressed` |
 | `alarm.c/h` | 故障码、闪烁与蜂鸣、触发停车 | `Alarm_Raise/Alarm_IsActive` |
@@ -144,6 +144,27 @@
 - 库没管、本文件补上的两点：**输出顶到限幅就丢掉同向增量**（抗饱和）、**目标为 0 且已停住时清状态**（防抖）。
 - 目标由外环"成对"写入，`__disable_irq()` 极短临界区，避免中断读到"一新一旧"的一对目标。
 
+### 3.1 为什么不用加速度计修正航向
+
+`NEUQ_MPU6050_read_data()` 一次 I2C 读 **14 字节**，加速度三轴本来就跟着回来了
+（`mpu6050_acc_x/y/z`），所以"加加速度计"的成本近乎为零。**但加进来也修不了 yaw**：
+
+- 加速度计测的是**比力**（重力 + 线加速度），它给的是**重力方向**，也就是 roll/pitch；
+  绕竖直轴的转动（yaw）在没有磁力计 / 双天线 GNSS 时**物理上不可观测**。
+- 在这个场景里硬做互补滤波还会**主动引入错误**：环岛上侧向加速度可达
+  3.2 m/s² ≈ 0.33 g，滤波会把它当成 `arctan(0.33) ≈ 18°` 的倾斜，
+  "修正"出一个根本不存在的姿态角，反过来污染航向。
+
+真正能纠 yaw 的是**赛道几何**：直道时预瞄点方位角 `atan2(yP, xP)` 就是一个连续的
+航向观测，比等稀疏的 AprilTag 强得多（M3 已经把这个量算出来了，接进航向环是 M4 的事）。
+
+那加速度计用来干什么（本版已经接的 + 待接的）：
+
+| 用途 | 状态 | 说明 |
+|------|------|------|
+| **安装/水平自检** | **已接** | 上电标定时顺便测重力方向 → `IMU_GetTiltDeg()`。IMU 装歪、车没放平、垫了东西会让所有角度静默偏移，这是唯一零成本能发现它的办法；无线 `S` 命令末尾的 `G<倾角>` 就是它 |
+| **打滑/推头检测** | 待接 | 纵向加速度与编码器不一致 = 轮子空转/抱死；侧向加速度与 `v·ω` 不一致 = 推头/甩尾。可用来动态修正 `LAT_ACC_MAX_CM_S2`（现在是拍脑袋的常数）。**接之前必须先标轴向映射**：把车往前推，看哪个轴读正 |
+| 修正 yaw | **不做** | 见上面两条，物理上不可能 |
 ### ⚠ 库 PID 的"逐拍"口径（调参必读）
 
 库的 `pid_value` 不是标准的每秒口径：
@@ -311,7 +332,7 @@ M2 把原来的一维 `switch(state)` 拆成三层，**每一层只回答一个�
 | `P,p,1.3` | 外环 Kp 倍数（**仅 `PURSUIT_ENABLE=0` 时生效**） |
 | `P,i,0.8` | 外环 Ki 倍数（同上） |
 | `P,d,1.5` | 外环 Kd 倍数（同上） |
-| `S` | 回传一行状态：`ST,<状态>,L<圈>,D<里程>,T<圈时>,V<视觉帧数>,A<故障码>` |
+| `S` | 回传一行状态：`ST,<状态>,L<圈>,D<里程>,T<圈时>,V<视觉帧数>,A<故障码>,G<倾角>` |
 | `R` | 复位到等待发车（清报警） |
 
 > 纯追踪没有"Kp 倍数"这个概念了：它的增益是几何量（曲率）+ 曲率限速 + 角速度环，
@@ -420,6 +441,7 @@ M2 把原来的一维 `switch(state)` 拆成三层，**每一层只回答一个�
 | 十字后找不到线 | `CROSS_MAX_CM` 太小，或视觉 `LINE` 标志恢复太慢 |
 | 断路跑偏 | 陀螺没校准（`IMU_IsReady()` 是否为 1）、`IMU_RATE_SIGN`、`YAW_KP` |
 | 视觉帧收不到 | 共地、TX/RX 交叉、波特率、PA9/PA10 是否被无线模块占用、`Comm_VisionIsFresh()` |
+| 航向总是偏、左右不对称 | 先发 `S` 看末尾的 `G<倾角>`：正常平放应 < 5°，偏大说明 IMU 装歪/车没放平（这会静默偏掉所有角度） |
 
 ---
 
@@ -497,6 +519,19 @@ gcc -std=c99 %INC% %COMM% tests\host\all_comm.c -o comm_test.exe :: 协议
 
 ## 12. 变更记录
 
+### M4b（用上库的 NEUQ_FIFO + 加速度计自检）
+
+1. **接收缓冲换成 `NEUQ_FIFO`**（`comm.c`）。原来手写的 head/tail 环形缓冲有三个问题：
+   浪费一个槽（`head+1==tail` 判满）、**没有内存屏障**（-O3 下编译器理论上可以把
+   `buf[head]=byte` 重排到 `head=next` 之后，这段是"中断写/主循环读"，重排就会读到旧字节）、
+   而且违反本项目自己写的原则（"外设一律用库的封装"）。`NEUQ_FIFO` 是双周期索引实现、
+   每次发布索引前后都有 `__DMB()`，库注释写的就是"串口中断写入、主循环读取"。
+   > 顺带说明：`NEUQ_FIFO` 从 M0 到现在**没有任何地方用过**，这是整个工程的欠账，不是这一版才有的。
+2. **上电标定时顺便测重力方向** → `IMU_GetGravityG()` / `IMU_GetTiltDeg()`，
+   无线 `S` 命令末尾追加 `G<倾角>`（向后兼容，旧解析不受影响）。
+   用于发现 IMU 装歪 / 车没放平这类**静默偏掉所有角度**的问题。
+3. **明确不用加速度计修正 yaw**：物理上不可观测，且弯里会把 0.33 g 的侧向加速度
+   误判成 18° 倾斜。理由与替代方案（赛道几何 + `atan2(yP,xP)`）见第 3.1 节。
 ### M4a（协议文件迁入工程）—— 本次
 
 1. **6 个协议文件从 `comm/` 真移动到 `CODE/`**（`gl_protocol` / `gl_vision_receiver` /

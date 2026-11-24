@@ -29,15 +29,22 @@ extern void NEUQ_Uart_Enable_RX_Interrupt(UART_DEV_ENUM DEV_select, uint8_t prio
 #define COMM_LINE_MAX       64u
 #define COMM_JUSTFLOAT_MAX  12u
 
-typedef struct
-{
-    uint8_t buf[COMM_RX_BUF_SIZE];
-    volatile uint16_t head;
-    volatile uint16_t tail;
-} Comm_Ring;
-
-static Comm_Ring s_ring_vision;
-static Comm_Ring s_ring_debug;
+/* 接收缓冲：直接用库的 NEUQ_FIFO（`NEUQ_lib_include.h` 已经包含了头文件）。
+ *
+ * 为什么不用自己写的 head/tail 环形缓冲：
+ *   1) NEUQ_FIFO 是**双周期索引**实现（索引跑 0..2N-1），`head==tail` 只表示空，
+ *      **不会浪费一个槽**，满/空语义清楚；
+ *   2) 每次发布索引前后都有 `__DMB()`。自己写的版本没有内存屏障，
+ *      -O3 下编译器理论上可以把 `buf[head]=byte` 重排到 `head=next` 之后，
+ *      而这段是"中断写 / 主循环读"，一旦重排就会读到旧字节；
+ *   3) 库注释写的就是"典型用法为串口中断写入、主循环读取"，正好是本场景。
+ *
+ * 容量各 256 字节：视觉 29 字节/帧 @50Hz、调试口 ASCII 行，都远远够。
+ */
+static uint8_t      s_buf_vision[COMM_RX_BUF_SIZE];
+static uint8_t      s_buf_debug[COMM_RX_BUF_SIZE];
+static NEUQ_FIFO_t  s_fifo_vision;
+static NEUQ_FIFO_t  s_fifo_debug;
 
 static char     s_line_debug[COMM_LINE_MAX];
 static uint16_t s_line_debug_len;
@@ -53,34 +60,19 @@ static uint8_t  s_tune_pending;
 static char     s_command;
 
 /* --------------------------------------------------------------------------
- * 环形缓冲
+ * 接收缓冲：一层薄封装，把"满了丢新字节"的策略固定下来
+ *
+ * NEUQ_FIFO_write_byte 在满时返回 ERROR 并丢弃本字节；比赛数据宁可丢也不能乱序，
+ * 所以这里不排队、不阻塞，直接忽略返回值。
  * ------------------------------------------------------------------------ */
-static void ring_reset(Comm_Ring *r)
+static void fifo_put(NEUQ_FIFO_t *fifo, uint8_t byte)
 {
-    r->head = 0;
-    r->tail = 0;
+    (void)NEUQ_FIFO_write_byte(fifo, byte);
 }
 
-static void ring_put(Comm_Ring *r, uint8_t byte)
+static uint8_t fifo_get(NEUQ_FIFO_t *fifo, uint8_t *byte)
 {
-    uint16_t next;
-
-    next = (uint16_t)((r->head + 1u) % COMM_RX_BUF_SIZE);
-    if (next == r->tail) {
-        return;   /* 满了就丢新字节，比赛数据宁可丢也不能乱序 */
-    }
-    r->buf[r->head] = byte;
-    r->head = next;
-}
-
-static uint8_t ring_get(Comm_Ring *r, uint8_t *byte)
-{
-    if (r->head == r->tail) {
-        return 0;
-    }
-    *byte = r->buf[r->tail];
-    r->tail = (uint16_t)((r->tail + 1u) % COMM_RX_BUF_SIZE);
-    return 1;
+    return (NEUQ_FIFO_read_byte(fifo, byte) == NEUQ_FIFO_OK) ? 1u : 0u;
 }
 
 /* --------------------------------------------------------------------------
@@ -303,7 +295,7 @@ static uint8_t poll_debug_line(void)
 {
     uint8_t byte;
 
-    while (ring_get(&s_ring_debug, &byte)) {
+    while (fifo_get(&s_fifo_debug, &byte)) {
         if (byte == '\n') {
             s_line_debug[s_line_debug_len] = '\0';
             return 1u;
@@ -326,8 +318,8 @@ static uint8_t poll_debug_line(void)
  * ======================================================================== */
 void Comm_Init(void)
 {
-    ring_reset(&s_ring_vision);
-    ring_reset(&s_ring_debug);
+    NEUQ_FIFO_init(&s_fifo_vision, s_buf_vision, COMM_RX_BUF_SIZE);
+    NEUQ_FIFO_init(&s_fifo_debug,  s_buf_debug,   COMM_RX_BUF_SIZE);
     s_line_debug_len = 0;
     s_tune_pending   = 0;
     s_command        = 0;
@@ -345,12 +337,12 @@ void Comm_Init(void)
 
 void Comm_OnByteVision(uint8_t byte)
 {
-    ring_put(&s_ring_vision, byte);
+    fifo_put(&s_fifo_vision, byte);
 }
 
 void Comm_OnByteDebug(uint8_t byte)
 {
-    ring_put(&s_ring_debug, byte);
+    fifo_put(&s_fifo_debug, byte);
 }
 
 void Comm_Poll(void)
@@ -361,7 +353,7 @@ void Comm_Poll(void)
     now = HAL_GetTick();
 
     /* 视觉口：字节直接进协议解析器，凑够一帧且 CRC/seq 通过才更新快照 */
-    while (ring_get(&s_ring_vision, &byte)) {
+    while (fifo_get(&s_fifo_vision, &byte)) {
         if (gl_vision_receiver_push(&s_rx, byte, now)) {
             vision_take(&s_rx.latest, now);
         }

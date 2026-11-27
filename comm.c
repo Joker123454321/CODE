@@ -3,14 +3,13 @@
   * @file    comm.c
   * @brief   串口收发实现
   *
-  *          - 中断里只做一件事：把字节塞进环形缓冲，绝不在中断里解析；
-  *          - 主循环 Comm_Poll() 把视觉字节喂给 comm/gl_vision_receiver 的
-  *            字节流解析器（自动找帧头 + CRC 校验 + 滑窗纠错），
-  *            只有"CRC 通过且 seq 有进展"的新帧才会更新快照；
-  *          - 无线口仍然是 ASCII 行协议，逐字节拼行再解析。
+  *          - 中断里只做一件事：把字节塞进接收 FIFO，不在中断里解析；
+  *          - 主循环 Comm_Poll() 把视觉字节喂给 gl_vision_receiver 的字节流解析器
+  *            （找帧头 + CRC + 滑窗纠错），只有"CRC 通过且 seq 有进展"的新帧
+  *            才更新快照；
+  *          - 无线口是 ASCII 行协议，逐字节拼行再解析。
   *
-  *          环形缓冲是单生产（中断）/单消费（主循环）模型，head/tail 用
-  *          volatile uint16_t，Cortex-M4 上读写是原子的，不需要关中断。           
+  *          接收 FIFO 是单生产（中断）/单消费（主循环），用库的 NEUQ_FIFO。
   ******************************************************************************
   */
 #include <stdio.h>
@@ -27,7 +26,7 @@
 extern void NEUQ_Uart_Enable_RX_Interrupt(UART_DEV_ENUM DEV_select, uint8_t priority);
 
 #define COMM_LINE_MAX       64u
-#define COMM_JUSTFLOAT_MAX  12u
+#define COMM_JUSTFLOAT_MAX  COMM_JUSTFLOAT_MAX_CH
 
 /* 接收缓冲：直接用库的 NEUQ_FIFO（`NEUQ_lib_include.h` 已经包含了头文件）。
  *
@@ -57,6 +56,11 @@ static uint16_t s_fb_seq;
 static char     s_tune_key;
 static float    s_tune_value;
 static uint8_t  s_tune_pending;
+static uint32_t s_dbg_bytes;
+static uint32_t s_dbg_lines;
+static uint8_t  s_motor_pending;
+static char     s_motor_key;
+static float    s_motor_value;
 static char     s_command;
 
 /* --------------------------------------------------------------------------
@@ -79,8 +83,7 @@ static uint8_t fifo_get(NEUQ_FIFO_t *fifo, uint8_t *byte)
  * 二进制帧 → 兼容快照
  *
  * 为什么还要维护 dev / flags 这两个"旧量"：
- *   M1 阶段 race.c / line_follow.c 还没换成纯追踪，先让它们靠映射位继续工作，
- *   把"换协议"和"换控制器"分两次验证；M3 之后 dev 只作调试量。
+ *   dev/flags 是由协议字段换算出来的兼容量，控制用的是预瞄点本身。
  * ------------------------------------------------------------------------ */
 
 /* 图像侧是否要求停车。
@@ -109,7 +112,7 @@ static uint8_t vision_stop_requested(const GlWireMessage *m)
 /* 断路盲区：协议 §4 把 gap_state=2/3/4/6 定义为"已确认断路"。
  * 这里只取 2/3（CROSSING / EXIT_CONFIRM）作为"该进 GAP 状态"的时刻：
  * 4(RECOVERY) 表示已经看到线在恢复，6(PREDICTED) 只是短时预测，
- * 都不该再触发一次盲行。M2 会把这段判据搬进新的元素表。 */
+ * 都不该再触发一次盲行。 */
 static uint8_t vision_in_gap(const GlWireMessage *m)
 {
     if ((m->gap_state == (uint8_t)GL_WIRE_GAP_CROSSING) ||
@@ -135,7 +138,7 @@ static void vision_take(const GlWireMessage *m, uint32_t now)
     s_vision.stamp_ms = now;
     s_vision.frames++;     
 
-    /* --- 导航字段原样保留，供 M3 纯追踪 / 延迟补偿使用 --- */
+    /* --- 导航字段 --- */
     s_vision.xP_mm       = m->xP_mm;
     s_vision.yP_mm       = m->yP_mm;
     s_vision.age_ms      = m->age_ms;
@@ -144,7 +147,7 @@ static void vision_take(const GlWireMessage *m, uint32_t now)
     s_vision.cross_state = m->cross_state;
     s_vision.circle_state = m->circle_state;
 
-    /* --- 路障字段原样保留，供 M4 使用 --- */
+    /* --- 路障字段 --- */
     s_vision.obstacle_color      = m->obstacle_color;
     s_vision.obstacle_state      = m->obstacle_state;
     s_vision.obstacle_flags      = m->obstacle_flags;
@@ -259,6 +262,33 @@ static void handle_debug_line(void)
         p++;
     }
 
+    /* W,<key>,<value>：手动调试模式下的左右轮目标 */
+    if ((p[0] == 'W' || p[0] == 'w') && (p[1] == ',')) {
+        p += 2;
+        key = *p;
+        if (key == '\0') {
+            return;
+        }
+        p++;
+        if (*p == ',') {
+            p++;
+        }
+        if (!parse_float(&p, &value)) {
+            return;
+        }
+        s_motor_key     = key;
+        s_motor_value   = value;
+        s_motor_pending = 1;
+        return;
+    }
+
+    /* 单独一个 P（后面没有逗号）：打印帮助，避免"发 P 没反应" */
+    if ((p[0] == 'P' || p[0] == 'p') &&
+        ((p[1] == '\0') || (p[1] == ' ') || (p[1] == '\r'))) {
+        s_command = 'H';
+        return;
+    }
+
     if ((p[0] == 'P' || p[0] == 'p') && (p[1] == ',')) {
         p += 2;
         key = *p;
@@ -286,6 +316,18 @@ static void handle_debug_line(void)
         s_command = 'R';
         return;
     }
+    if ((p[0] == 'Q' || p[0] == 'q') && (p[1] == '\0' || p[1] == '\r')) {
+        s_command = 'Q';
+        return;
+    }
+    if ((p[0] == 'M' || p[0] == 'm') && (p[1] == '\0' || p[1] == '\r')) {
+        s_command = 'M';
+        return;
+    }
+    if ((p[0] == 'X' || p[0] == 'x') && (p[1] == '\0' || p[1] == '\r')) {
+        s_command = 'X';
+        return;
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -296,12 +338,17 @@ static uint8_t poll_debug_line(void)
     uint8_t byte;
 
     while (fifo_get(&s_fifo_debug, &byte)) {
-        if (byte == '\n') {
+        s_dbg_bytes++;
+
+        /* \r、\n、\r\n 都当作一行结束：不同上位机的"发送新行"设置不一样，
+         * 只认 \n 会让"只发 \r"的终端完全没反应。 */
+        if ((byte == '\n') || (byte == '\r')) {
+            if (s_line_debug_len == 0u) {
+                continue;               /* 空行 / CRLF 的第二个字符 */
+            }
             s_line_debug[s_line_debug_len] = '\0';
+            s_dbg_lines++;
             return 1u;
-        }
-        if (byte == '\r') {
-            continue;
         }
         if (s_line_debug_len < (uint16_t)(COMM_LINE_MAX - 1u)) {
             s_line_debug[s_line_debug_len] = (char)byte;
@@ -322,6 +369,9 @@ void Comm_Init(void)
     NEUQ_FIFO_init(&s_fifo_debug,  s_buf_debug,   COMM_RX_BUF_SIZE);
     s_line_debug_len = 0;
     s_tune_pending   = 0;
+    s_motor_pending  = 0;
+    s_dbg_bytes      = 0;
+    s_dbg_lines      = 0;
     s_command        = 0;
     s_fb_seq         = 0;
 
@@ -496,6 +546,31 @@ uint8_t Comm_TakeTune(char *key, float *value)
     }
     s_tune_pending = 0;
     return 1;
+}
+
+uint8_t Comm_TakeMotor(char *key, float *value)
+{
+    if (!s_motor_pending) {
+        return 0;
+    }
+    if (key != 0) {
+        *key = s_motor_key;
+    }
+    if (value != 0) {
+        *value = s_motor_value;
+    }
+    s_motor_pending = 0;
+    return 1;
+}
+
+void Comm_GetDebugStats(uint32_t *rx_bytes, uint32_t *lines)
+{
+    if (rx_bytes != 0) {
+        *rx_bytes = s_dbg_bytes;
+    }
+    if (lines != 0) {
+        *lines = s_dbg_lines;
+    }
 }
 
 char Comm_TakeCommand(void)

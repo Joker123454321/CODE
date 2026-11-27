@@ -6,7 +6,7 @@
   *          库里已经给了三个全局 pid_value，直接用它们，不再自己造 PID：
   *              yaw_angle_wheel       ← 方向环：视觉偏差 → 目标角速度 ω
   *              yaw_anglespeed_wheel  ← 航向环：yaw 误差 → ω（十字/断路直行用）
-  *              yaw_speed_wheel       ← 预留（本版未用）
+  *              yaw_speed_wheel       ← 预留未用
   *
   *          用法要点（也是库的口径）：
   *            OUT = Kp*Ek + Ki*Ek_total + Kd*(Ek - Ek1)
@@ -32,6 +32,7 @@ static uint8_t s_dev_invert = VISION_DEV_INVERT;
 static float   s_kp_scale   = 1.0f;   /* 现场调参倍数 */
 static float   s_ki_scale   = 1.0f;
 static float   s_kd_scale   = 1.0f;
+static float   s_devpid_lat    = LAT_ACC_MAX_CM_S2;   /* 可在线改 */
 
 static float wrap_pi(float a)
 {
@@ -74,6 +75,16 @@ void LineFeed_Reset(void)
 void LineFeed_SetDevInvert(uint8_t invert)
 {
     s_dev_invert = (invert != 0) ? 1 : 0;
+}
+
+void LineFeed_SetLatAccMax(float lat_acc_cm_s2)
+{
+    s_devpid_lat = BOARD_CLAMP(lat_acc_cm_s2, 50.0f, 2000.0f);
+}
+
+float LineFeed_GetLatAccMax(void)
+{
+    return s_devpid_lat;
 }
 
 void LineFeed_SetGainScale(float kp_scale, float ki_scale, float kd_scale)
@@ -126,7 +137,7 @@ float LineFeed_UpdateScaled(float dev, float v_cm_s, float dt, float gain_scale)
 
     /* ω 限幅：低速受 OMEGA_MAX，高速受侧向加速度约束 */
     speed_for_limit = (BOARD_ABS(v_cm_s) > 10.0f) ? BOARD_ABS(v_cm_s) : 10.0f;
-    omega_max = LAT_ACC_MAX_CM_S2 / speed_for_limit;
+    omega_max = s_devpid_lat / speed_for_limit;
     if (omega_max > OMEGA_MAX_RAD_S) {
         omega_max = OMEGA_MAX_RAD_S;
     }

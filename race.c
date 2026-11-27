@@ -3,7 +3,7 @@
   * @file    race.c
   * @brief   决策层实现：Mode × Element × Motion
   *
-  *          相比 M1 的"一维状态机"，本版把三件事拆开：
+  *          三层结构：
   *
   *          Mode    = 运行阶段（发车/跑/停/完成）。管仲裁与安全：
   *                    急停键、报警、视觉来源、停车停稳、第二圈。
@@ -17,8 +17,7 @@
   *               并且超时/超里程都由 k_elem_ops[] 统一处理；
   *            3) 停车：目标归零后还要实测轮速降下来才算停稳。
   *
-  *          行为对齐：本文件是 M1 版本的重构，判据、阈值、优先级都没动，
-  *          34 项状态机回归测试原样通过（见 tests/host/test_race.c）。
+  *          判据、阈值、优先级由 tests/host/test_race.c 覆盖。
   ******************************************************************************
   */
 #include "NEUQ_lib_include.h"
@@ -116,6 +115,10 @@ static uint8_t     s_stop_req = 0;
 /* --- 可在线调整的参数 --- */
 static float       s_v_base = V_LINE_CM_S;
 
+/* --- 手动调试目标 --- */
+static float       s_manual_l = 0.0f;
+static float       s_manual_r = 0.0f;
+
 /* ==========================================================================
  * 小工具
  * ======================================================================== */
@@ -189,7 +192,7 @@ static uint8_t confirm_flag(uint32_t *since, uint8_t present,
 }
 
 /* 视觉新鲜 + 某标志持续确认。
- * 视觉一断就立刻把定时器清零（等价于旧版"不新鲜就把所有 present 置 0"），
+ * 视觉一断就立刻把定时器清零，
  * 否则陈旧标志可能在恢复瞬间被误判为"已确认"。 */
 static uint8_t confirm_vision_flag(uint32_t *since, uint32_t flag, uint32_t need_ms)
 {
@@ -263,7 +266,7 @@ static void gap_fail(void)
 
 /* ==========================================================================
  * 元素：CROSS（十字）
- *   旧版逻辑：标志确认后**锁航向直行**，跑够 CROSS_MIN_CM 且重新看到正常赛道
+ *   标志确认后锁航向直行，跑够 CROSS_MIN_CM 且重新看到正常赛道
  *   才退出；找不到线就靠 CROSS_MAX_CM 强制退出（表里统一判）。
  * ======================================================================== */
 static uint8_t cross_want(void)
@@ -702,6 +705,44 @@ static void element_step(float dt)
 }
 
 /* ==========================================================================
+ * Mode: MANUAL（手动调试）
+ *
+ *   直接给左右轮目标，不经过 Chassis_Apply：
+ *     - 不走差速解算，"输多少就是多少"，调内环/量死区时最直观；
+ *     - 不看视觉、不看里程，摄像头没接也能用；
+ *     - 但仍然受报警和急停键保护。
+ * ======================================================================== */
+static void mode_manual(float dt)
+{
+    float l;
+    float r;
+    float v;
+    float w;
+
+    /* 手动模式是台架模式：只让"超速"这种真实危险停车，
+     * 视觉丢失 / 断路过里程 / 堵转 / 方向不一致 / 低压都不该打断调试
+     * （它们要么与手动无关，要么正是你要查的东西）。急停键仍然有效。 */
+    if ((s_stop_req != 0u) || (Alarm_GetCode() == ALARM_SPEED_OVER)) {
+        s_manual_l = 0.0f;
+        s_manual_r = 0.0f;
+        mode_enter(RACE_MODE_STOP);
+        return;
+    }
+
+    l = s_manual_l;
+    r = s_manual_r;
+
+    /* 左右目标反解成 (v, ω) 再走 publish：
+     * 与正式比赛完全同一条链路 —— 差速解算、差速饱和回退、加速度限幅、内环 PI。
+     * (l,r) -> (v,ω) -> (l,r) 是恒等变换，所以"给多少"和"正式跑多少"一致；
+     * 唯一区别是手动目标也受 ACC_LIMIT_CM_S2 限速，不会阶跃。 */
+    v = (l + r) * 0.5f;
+    w = (r - l) / TRACK_WIDTH_CM;
+
+    publish(v, w, dt);
+}
+
+/* ==========================================================================
  * Mode: STOP（停车并确认停稳）
  * ======================================================================== */
 static void mode_stop(float dt)
@@ -842,6 +883,9 @@ void Race_Update(float dt)
     case RACE_MODE_FINISH:
         mode_finish(dt);
         break;
+    case RACE_MODE_MANUAL:
+        mode_manual(dt);
+        break;
     default:
         mode_enter(RACE_MODE_STOP);
         break;
@@ -851,6 +895,52 @@ void Race_Update(float dt)
 void Race_RequestStop(void)
 {
     s_stop_req = 1;
+}
+
+void Race_EnterManual(void)
+{
+    s_manual_l = 0.0f;
+    s_manual_r = 0.0f;
+    s_stop_req = 0u;
+    s_lap = 0u;
+    s_lap1_ms = 0u;
+    s_last_elem_odom = 0.0f;
+    s_ring_progress = 0.0f;
+
+    /* 手动调试时"视觉丢失"这类报警不该挡住操作，清掉 */
+    Alarm_Clear();
+    Motion_Stop(0, 0);
+    WheelSpeed_Reset();
+    Chassis_Init();
+
+    s_elem = RACE_ELEMENT_LINE;
+    mode_enter(RACE_MODE_MANUAL);
+}
+
+void Race_ExitManual(void)
+{
+    Race_Init();
+}
+
+void Race_SetManualSpeed(float left_cm_s, float right_cm_s)
+{
+    s_manual_l = BOARD_CLAMP(left_cm_s, -SPEED_MAX_CM_S, SPEED_MAX_CM_S);
+    s_manual_r = BOARD_CLAMP(right_cm_s, -SPEED_MAX_CM_S, SPEED_MAX_CM_S);
+}
+
+void Race_GetManualSpeed(float *left_cm_s, float *right_cm_s)
+{
+    if (left_cm_s != 0) {
+        *left_cm_s = s_manual_l;
+    }
+    if (right_cm_s != 0) {
+        *right_cm_s = s_manual_r;
+    }
+}
+
+uint8_t Race_IsManual(void)
+{
+    return (s_mode == RACE_MODE_MANUAL) ? 1u : 0u;
 }
 
 void Race_SetBaseSpeed(float cm_s)
@@ -869,6 +959,8 @@ RaceState Race_GetState(void)
         return RACE_STATE_STOP;
     case RACE_MODE_FINISH:
         return RACE_STATE_FINISH;
+    case RACE_MODE_MANUAL:
+        return RACE_STATE_MANUAL;
     case RACE_MODE_RUN:
     default:
         return k_elem_state[s_elem];
@@ -877,12 +969,12 @@ RaceState Race_GetState(void)
 
 static const char *k_state_names[] =
 {
-    "INIT", "WAIT", "LINE", "CROSS", "RING", "GAP", "STOP", "FINISH"
+    "INIT", "WAIT", "LINE", "CROSS", "RING", "GAP", "STOP", "FINISH", "MANUAL"
 };
 
 const char *Race_StateName(RaceState state)
 {
-    if ((uint8_t)state > (uint8_t)RACE_STATE_FINISH) {
+    if ((uint8_t)state > (uint8_t)RACE_STATE_MANUAL) {
         return "?";
     }
     return k_state_names[(uint8_t)state];
@@ -911,6 +1003,8 @@ const char *Race_ModeName(RaceMode mode)
         return "STOP";
     case RACE_MODE_FINISH:
         return "FINISH";
+    case RACE_MODE_MANUAL:
+        return "MANUAL";
     default:
         return "?";
     }

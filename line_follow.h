@@ -51,6 +51,10 @@ void  LineFeed_SetDevInvert(uint8_t invert);
 /** 外环增益倍数（现场调参，默认 1.0/1.0/1.0） */
 void  LineFeed_SetGainScale(float kp_scale, float ki_scale, float kd_scale);
 
+/** 侧向加速度上限（cm/s²），决定 ω 限幅；无线 P,l 命令改 */
+void  LineFeed_SetLatAccMax(float lat_acc_cm_s2);
+float LineFeed_GetLatAccMax(void);
+
 /** 调试：滤波后的偏差、最近一次 ω、PID 三相输出 */
 float LineFeed_GetDevFiltered(void);
 float LineFeed_GetOmega(void);

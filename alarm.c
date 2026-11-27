@@ -17,7 +17,7 @@ static uint32_t  s_last_beep_ms = 0;
 static const char *k_alarm_names[] =
 {
     "NONE", "VISION_LOST", "GAP_TIMEOUT", "SPEED_OVER",
-    "MOTOR_STALL", "BATTERY_LOW"
+    "MOTOR_STALL", "BATTERY_LOW", "DIR_MISMATCH"
 };
 
 void Alarm_Init(void)

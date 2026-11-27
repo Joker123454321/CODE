@@ -12,6 +12,11 @@
 static PursuitOut s_out;
 static float      s_i_term;      /* 角速度环积分项（rad/s 口径） */
 
+/* 运行时可调参数（无线 P 命令改），初值取 board_config.h 的默认值 */
+static float s_pursuit_lat = LAT_ACC_MAX_CM_S2;
+static float s_rate_kp = PURSUIT_RATE_KP;
+static float s_rate_ki = PURSUIT_RATE_KI;
+
 /* 小工具：不用 fmaxf/fminf，避免再给库/microlib 添麻烦 */
 static float clampf(float x, float lo, float hi)
 {
@@ -40,6 +45,26 @@ void Pursuit_Init(void)
 void Pursuit_Reset(void)
 {
     s_i_term = 0.0f;
+}
+
+void Pursuit_SetTuning(float lat_acc_cm_s2, float rate_kp, float rate_ki)
+{
+    s_pursuit_lat = clampf(lat_acc_cm_s2, 50.0f, 2000.0f);
+    s_rate_kp = clampf(rate_kp, 0.0f, 5.0f);
+    s_rate_ki = clampf(rate_ki, 0.0f, 5.0f);
+}
+
+void Pursuit_GetTuning(float *lat_acc_cm_s2, float *rate_kp, float *rate_ki)
+{
+    if (lat_acc_cm_s2 != 0) {
+        *lat_acc_cm_s2 = s_pursuit_lat;
+    }
+    if (rate_kp != 0) {
+        *rate_kp = s_rate_kp;
+    }
+    if (rate_ki != 0) {
+        *rate_ki = s_rate_ki;
+    }
 }
 
 uint8_t Pursuit_Step(float x_m, float y_m, float age_s,
@@ -116,7 +141,7 @@ uint8_t Pursuit_Step(float x_m, float y_m, float age_s,
 
     /* ---------- 3) 曲率限速：v = √(a_lat / κ_cm) ---------- */
     if (fabsf(kappa) > 1e-4f) {
-        v_lim = sqrtf((LAT_ACC_MAX_CM_S2 * 100.0f) / fabsf(kappa));
+        v_lim = sqrtf((s_pursuit_lat * 100.0f) / fabsf(kappa));
     } else {
         v_lim = SPEED_MAX_CM_S;
     }
@@ -138,10 +163,10 @@ uint8_t Pursuit_Step(float x_m, float y_m, float age_s,
         float ctrl_dt = CONTROL_DT_S;
 
         err = omega - yaw_rate_rad_s;
-        s_i_term += err * ctrl_dt * PURSUIT_RATE_KI;
+        s_i_term += err * ctrl_dt * s_rate_ki;
         i_max = PURSUIT_RATE_I_MAX;
         s_i_term = clampf(s_i_term, -i_max, i_max);
-        omega += (PURSUIT_RATE_KP * err) + s_i_term;
+        omega += (s_rate_kp * err) + s_i_term;
     }
 #else
     (void)err;
@@ -156,7 +181,7 @@ uint8_t Pursuit_Step(float x_m, float y_m, float age_s,
         if (v_m < 0.1f) {
             v_m = 0.1f;
         }
-        omega_max = (LAT_ACC_MAX_CM_S2 / 100.0f) / v_m;
+        omega_max = (s_pursuit_lat / 100.0f) / v_m;
         if (omega_max > OMEGA_MAX_RAD_S) {
             omega_max = OMEGA_MAX_RAD_S;
         }

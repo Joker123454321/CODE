@@ -46,7 +46,8 @@ typedef enum
     RACE_STATE_RING,
     RACE_STATE_GAP,
     RACE_STATE_STOP,
-    RACE_STATE_FINISH
+    RACE_STATE_FINISH,
+    RACE_STATE_MANUAL      /* 手动调试：不需要视觉，直接给左右轮目标 */
 } RaceState;
 
 /* ---------------- 第一层：Mode ---------------- */
@@ -56,7 +57,8 @@ typedef enum
     RACE_MODE_WAIT,
     RACE_MODE_RUN,
     RACE_MODE_STOP,
-    RACE_MODE_FINISH
+    RACE_MODE_FINISH,
+    RACE_MODE_MANUAL
 } RaceMode;
 
 /* ---------------- 第二层：Element ---------------- */
@@ -81,6 +83,18 @@ void Race_RequestStop(void);
 
 /** 在线改巡线基础速度（cm/s，弯道限速按曲率自动跟） */
 void Race_SetBaseSpeed(float cm_s);
+
+/* ---------------- 手动调试模式（无摄像头也能试电机/整定内环） ---------------- */
+
+/** 进入手动模式：清报警与状态机，左右目标先置 0。整个过程不需要视觉 */
+void Race_EnterManual(void);
+/** 退出手动模式，回到等待发车 */
+void Race_ExitManual(void);
+/** 给左右轮目标（cm/s，前进为正，内部按 SPEED_MAX 限幅） */
+void Race_SetManualSpeed(float left_cm_s, float right_cm_s);
+/** 读回当前手动目标，供增量修改（只改一侧时用） */
+void Race_GetManualSpeed(float *left_cm_s, float *right_cm_s);
+uint8_t Race_IsManual(void);
 
 /* ---------------- 投影 / 兼容接口 ---------------- */
 RaceState    Race_GetState(void);

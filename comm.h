@@ -19,17 +19,15 @@
   *      comm/gl_vision_receiver.h/.c   新鲜度（接收超时 + age_ms）+ seq 去重
   *      comm/gl_feedback_protocol.h/.c 反向 TYPE=03 运动/圈数回传（24 字节）
   *
-  *  坐标约定（**与旧 ASCII 协议的根本区别**）：
+  *  坐标约定：
   *    - xP_mm / yP_mm 是"后轴中点 → 预瞄点"的前向/左向距离，单位 mm；
   *    - 左为正，所以"车偏左"时赛道中心在车的右侧 ⇒ yP_mm < 0；
   *    - 旧外环要的 dev（车偏左为正，-100~+100）由 yP 换算：
   *          dev = -yP_mm × 100 / 225      （225 mm = 45 cm 赛道的半宽）
-  *      这样 M1 阶段可以直接复用原来的 line_follow 外环，行为可对比；
-  *      M3 接入纯追踪后改用 kappa，dev 只作调试量。
+  *      控制本身用预瞄点，dev 只作调试与兼容。
   *
   * ============================ 反向反馈（TYPE=03） ============================
-  *  圈数只有主板知道，而图像侧的路障状态机（RED_BRAKE / RED_WAIT）需要圈数，
-  *  所以必须把 (圈数, 里程, 航向, 车速) 回传给香橙派：
+  *  (圈数, 里程, 航向, 车速) 回传给香橙派，圈数只有主板知道：
   *
   *      AA 55 | TYPE=03 | LEN=12 | seq(2) | lap(2) | flags(1) | 0(1)
   *      | distance_mm(4) | yaw_mrad(4) | speed_mmps(2) | sample_age_ms(2)
@@ -43,12 +41,16 @@
   *  USART1，115200 8N1，ASCII 行。用于现场调参、看状态，不影响比赛流程。
   *
   *      P,<key>,<value>\n   调参：key 为单字符，value 为浮点
+  *      W,<key>,<value>\n   手动电机目标（cm/s）：l 左轮 / r 右轮 / b 双轮
   *      S\n                 回传一行文本状态
+  *      Q\n                 回传当前调参值
+  *      M\n / X\n           进入 / 退出手动调试模式
   *      R\n                 复位到"等待发车"
   *
-  *  已注册的 key（control.c 里实现，可自行增删）：
-  *      'v' 巡线基础速度 cm/s      'p' 外环 Kp 倍数
-  *      'i' 外环 Ki 倍数           'd' 外环 Kd 倍数
+  *  P 的 key（control.c 里实现）：
+  *      'v' 基础车速       'k' 内环 Kp        'u' 内环 Ki
+  *      'l' 侧向加速度上限  'y' 角速度环 Kp     'z' 角速度环 Ki
+  *      'p'/'i'/'d' 偏差外环 Kp/Ki/Kd 倍数
   ******************************************************************************
   */
 #ifndef _COMM_H_
@@ -58,8 +60,8 @@
 
 /*------------------------------------------------------------------------------
  * 兼容位：race.c / line_follow.c 仍然按这套标志工作。
- * 这些位**不再由图像组直接给**，而是 comm.c 从二进制帧的
- * gap_state / cross_state / circle_state / obstacle_flags 映射出来的。
+ * 这些位不改动 race.c 的判据，由 comm.c 从二进制帧的
+ * gap_state / cross_state / circle_state / obstacle_flags 映射得到。
  *---------------------------------------------------------------------------*/
 #define VISION_FLAG_VALID       0x01u   /* P 点有效（gl flags bit0） */
 #define VISION_FLAG_CROSS       0x02u   /* cross_state != NONE */
@@ -92,7 +94,7 @@ typedef struct
     uint8_t  cross_state;/* GlWireCross */
     uint8_t  circle_state;/* GlWireCircle */
 
-    /* --- 路障（供 M4 使用） --- */
+    /* --- 路障字段 --- */
     uint8_t  obstacle_color;      /* 0 无 / 1 绿 / 2 黄 / 3 红 */
     uint8_t  obstacle_state;      /* GlWireObstacleState */
     uint8_t  obstacle_flags;      /* GL_OBSTACLE_* */
@@ -135,7 +137,12 @@ void Comm_SendJustFloat(const float *ch, uint8_t count);
 
 /** 取一条待处理的调参命令（返回 1 表示取到） */
 uint8_t Comm_TakeTune(char *key, float *value);
-/** 取一条待处理的命令（'S' 状态 / 'R' 复位），返回 0 表示没有 */
+/** 取一条手动电机命令（W,<key>,<value>），返回 1 表示取到 */
+uint8_t Comm_TakeMotor(char *key, float *value);
+/** 取一条待处理的命令（S/Q/M/X/R/H），返回 0 表示没有 */
 char Comm_TakeCommand(void);
+
+/** 调试口接收统计：累计字节数与已解析行数（排查"指令没反应"） */
+void Comm_GetDebugStats(uint32_t *rx_bytes, uint32_t *lines);
 
 #endif /* _COMM_H_ */

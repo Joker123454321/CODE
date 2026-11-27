@@ -56,6 +56,12 @@ uint8_t Pursuit_Step(float x_m, float y_m, float age_s,
                      float v_nom_cm_s, float gain_scale,
                      PursuitOut *out);
 
+/** 在线改三个可调参数（无线 P,l / P,y / P,z 命令）：
+  *   lat_acc_cm_s2 侧向加速度上限，直接决定弯道能跑多快
+  *   rate_kp/rate_ki 角速度环增益（Ki 是"每秒"口径） */
+void Pursuit_SetTuning(float lat_acc_cm_s2, float rate_kp, float rate_ki);
+void Pursuit_GetTuning(float *lat_acc_cm_s2, float *rate_kp, float *rate_ki);
+
 /** 最近一次输出（调试用，避免上层自己存） */
 const PursuitOut *Pursuit_GetLast(void);
 

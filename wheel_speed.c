@@ -1,23 +1,17 @@
 /**
   ******************************************************************************
   * @file    wheel_speed.c
-  * @brief   轮速闭环实现（串级内环，基于 NEUQ_PID 的 IncrementalPID）
+  * @brief   轮速闭环实现（内环）
   *
-  *          直接用库里为"直道速度环"准备好的两个全局增量式 PID：
-  *              stra_speed_wheel_1  → 左轮
-  *              stra_speed_wheel_2  → 右轮
-  *          以及库函数：
-  *              Ipid_parameters_setting()   写增益、清误差
-  *              IncrementalPID_Update()     返回本拍 PWM 增量
+  *          用库的两个全局增量式 PID：stra_speed_wheel_1（左）、stra_speed_wheel_2（右）。
   *
-  *          结构：
-  *            Δpwm = Kp*(e_k - e_{k-1}) + Ki*e_k          ← 库 IncrementalPID_Update()
-  *            pwm  = clamp(pwm + Δpwm, -10000, +10000)
+  *            dpwm = Kp*(e_k - e_{k-1}) + Ki*e_k        <- 库 IncrementalPID_Update()
+  *            pwm  = clamp(pwm + dpwm, -10000, +10000)
   *
-  *          库没管、但工程上必须处理的两点，放在本文件：
-  *            1) 积分饱和：输出顶到限幅、误差又推同一个方向时，本拍不再累加；
-  *            2) 停车抖动：目标为 0 且轮子已经很慢时直接清零并复位 PI，
-  *               否则增量式 PI 会在 0 附近来回抖，车"咯噔咯噔"。
+  *          本文件额外处理两件事：
+  *            1) 抗饱和：输出顶到限幅、误差又推同一方向时，本拍不再累加；
+  *            2) 停车抖动：目标为 0 且轮子已停住时清零并复位 PI，
+  *               否则增量式 PI 会在 0 附近来回抖。
   ******************************************************************************
   */
 #include "NEUQ_lib_include.h"
@@ -35,6 +29,19 @@ static volatile float s_target_l = 0.0f;
 static volatile float s_target_r = 0.0f;
 static float s_pwm_l = 0.0f;
 static float s_pwm_r = 0.0f;
+
+/* 调试量（VOFA 用）：误差与本拍实际生效的增量 */
+static float s_err_l = 0.0f;
+static float s_err_r = 0.0f;
+static float s_delta_l = 0.0f;
+static float s_delta_r = 0.0f;
+
+/* 当前生效的内环增益（改增益时同步保存，供 Q 命令回读） */
+static float s_wheel_kp = WHEEL_KP;
+static float s_wheel_ki = WHEEL_KI;
+static float s_wheel_kd = WHEEL_KD;
+
+
 
 /* 指向库里的两个全局增量式 PID（左右各一个） */
 static IncrementalPID *const s_pid_l = &stra_speed_wheel_1;
@@ -81,6 +88,9 @@ void WheelSpeed_SetGains(float kp, float ki, float kd)
 
     primask = __get_PRIMASK();
     __disable_irq();
+    s_wheel_kp = kp;
+    s_wheel_ki = ki;
+    s_wheel_kd = kd;
     pid_setup(s_pid_l, kp, ki, kd);
     pid_setup(s_pid_r, kp, ki, kd);
     if (primask == 0u) {
@@ -185,25 +195,60 @@ void WheelSpeed_Update(void)
 {
     float target_l;
     float target_r;
-    float pwm_l;
-    float pwm_r;
+    float speed_l;
+    float speed_r;
+    float before_l;
+    float before_r;
 
     /* 目标成对读出，避免本拍用的是"一新一旧" */
     target_l = s_target_l;
     target_r = s_target_r;
 
 #if (WHEEL_LOOP_ENABLE == 0)
-    /* 开环调试模式：目标直接当占空比用（标定方向、死区、速度-占空比曲线） */
-    Motor_SetLeft((int16_t)BOARD_CLAMP(target_l * 50.0f, PWM_OUT_MIN, PWM_OUT_MAX));
-    Motor_SetRight((int16_t)BOARD_CLAMP(target_r * 50.0f, PWM_OUT_MIN, PWM_OUT_MAX));
-    return;
+    /* 开环：目标 ×50 直接当占空比，不带反馈（标方向、测死区用）。
+     * s_pwm 也要更新，否则 VOFA 的 PWM 通道会一直是 0。 */
+    s_pwm_l = BOARD_CLAMP(target_l * 50.0f, PWM_OUT_MIN, PWM_OUT_MAX);
+    s_pwm_r = BOARD_CLAMP(target_r * 50.0f, PWM_OUT_MIN, PWM_OUT_MAX);
+    s_err_l = 0.0f;
+    s_err_r = 0.0f;
+    s_delta_l = 0.0f;
+    s_delta_r = 0.0f;
+    Motor_SetLeft((int16_t)s_pwm_l);
+    Motor_SetRight((int16_t)s_pwm_r);
 #else
-    pwm_l = wheel_update_one(s_pid_l, &s_pwm_l, target_l, Encoder_GetSpeedL());
-    pwm_r = wheel_update_one(s_pid_r, &s_pwm_r, target_r, Encoder_GetSpeedR());
+    speed_l = Encoder_GetSpeedL();
+    speed_r = Encoder_GetSpeedR();
 
-    Motor_SetLeft((int16_t)pwm_l);
-    Motor_SetRight((int16_t)pwm_r);
+    /* PI 的输入误差（调试时就是看这两条和目标/实测对不对） */
+    s_err_l = target_l - speed_l;
+    s_err_r = target_r - speed_r;
+
+    before_l = s_pwm_l;
+    before_r = s_pwm_r;
+
+    (void)wheel_update_one(s_pid_l, &s_pwm_l, target_l, speed_l);
+    (void)wheel_update_one(s_pid_r, &s_pwm_r, target_r, speed_r);
+
+    /* 本拍真正生效的增量（抗饱和/清零之后的值） */
+    s_delta_l = s_pwm_l - before_l;
+    s_delta_r = s_pwm_r - before_r;
+
+    Motor_SetLeft((int16_t)s_pwm_l);
+    Motor_SetRight((int16_t)s_pwm_r);
 #endif
+}
+
+void WheelSpeed_GetGains(float *kp, float *ki, float *kd)
+{
+    if (kp != 0) {
+        *kp = s_wheel_kp;
+    }
+    if (ki != 0) {
+        *ki = s_wheel_ki;
+    }
+    if (kd != 0) {
+        *kd = s_wheel_kd;
+    }
 }
 
 float WheelSpeed_GetPwmL(void)
@@ -214,4 +259,24 @@ float WheelSpeed_GetPwmL(void)
 float WheelSpeed_GetPwmR(void)
 {
     return s_pwm_r;
+}
+
+float WheelSpeed_GetErrL(void)
+{
+    return s_err_l;
+}
+
+float WheelSpeed_GetErrR(void)
+{
+    return s_err_r;
+}
+
+float WheelSpeed_GetDeltaL(void)
+{
+    return s_delta_l;
+}
+
+float WheelSpeed_GetDeltaR(void)
+{
+    return s_delta_r;
 }

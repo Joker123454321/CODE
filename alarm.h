@@ -20,6 +20,7 @@ typedef enum
     ALARM_SPEED_OVER,      /* 轮速超限（打滑/编码器故障） */
     ALARM_MOTOR_STALL,     /* 给足 PWM 却不动（堵转/断线） */
     ALARM_BATTERY_LOW,     /* 电池低压 */
+    ALARM_DIR_MISMATCH,    /* 给了正向目标却在反向跑：电机方向 / 编码器符号不一致 */
     ALARM_COUNT
 } AlarmCode;
 
